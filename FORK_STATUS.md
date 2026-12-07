@@ -6,6 +6,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 - **Upstream remote:** `https://github.com/tangency-labs/solidcraft.git` (`main`)
 - **Merge strategy:** Merge `upstream/main` into `main` (never force-push `main`). Develop changes on short-lived branches, open a fork PR, and auto-merge into `main` once checks pass.
+- **Build & CI Runner (`x2`):** Heavy Rust builds, clippy, and `cargo xtask` checks run on the self-hosted Windows runner **`x2`** via `.github/workflows/fork-x2-ci.yml` (automatic on PRs to `main`, or manual via `gh workflow run fork-x2-ci.yml --ref <branch> -f mode=fast|ci|check|test|probe`) with a persistent incremental `CARGO_TARGET_DIR` (`D:\GHRunner\_work\solidcraft-x2-target`). Avoid slow full-workspace cold Rust builds inside ephemeral AI cloud VMs; push to a PR branch and verify on `x2` instead.
 - **GitHub Labels (on `jmclaren7/solidcraft-rapid-vibe`):**
   - `fork-goal` — Custom goals/features for this fork (highest priority for the builder).
   - `upstream-pr` — Harvested or evaluated upstream PRs.
