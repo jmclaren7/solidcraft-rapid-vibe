@@ -32,10 +32,11 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Source | Issue | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|---|
-| _None yet_ | — | — | — | — | — | GitHub Issues enabled on fork |
+| upstream | [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928) | Chamfer: a chamfer whose stored edge names no longer resolve now takes 7.7 s instead of 0.3 s to fail (62 edges, likely since #26875) | #1 | open | 2026-12-07 | Cached blend edge name lookups across `blend_edges_on`, `blend_edge_by_name`, `blend_edges_by_name`, and edit-dialog refill; lazy taken-edge resolution in `successor_edge_filtered` |
 
 ## Recent Automation Runs
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-07 — Issue Builder (`#27928`):** Selected upstream issue [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928) (Chamfer/fillet O(N^2)/O(N^3) lost-edge lookup regression from `replaced_blend_edge`), fixed via `BlendEdgeCache` + lazy `successor_edge_filtered` + `blend_edges_by_name`, added regression tests in `crates/doc/src/eval.rs` and `crates/engine/src/naming_history_tests.rs`, opened fork PR #1.
 - **2026-12-06 — Initial setup:** Enabled fork GitHub Issues, created tracking labels (`fork-goal`, `upstream-pr`, `upstream-issue`, `automated`, `blocked`), fast-forwarded `main` to upstream `e73866e26c`, and initialized `FORK_STATUS.md`.
