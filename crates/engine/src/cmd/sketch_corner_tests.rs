@@ -548,6 +548,104 @@ fn a_fillet_of_a_nearly_straight_or_folded_corner_with_dimensions_does_not_panic
     }
 }
 
+/// #28085: a point held coincident on an arc and a construction line lies on the arc itself, so
+/// it must not draw a stray dashed extension across to either end of the arc (neither while editing
+/// nor once the sketch is finished).
+#[test]
+fn a_point_on_an_arc_and_a_line_draws_no_stray_extension() {
+    use cad_values::{Plane, Vec3};
+
+    let mut s = new_sketch();
+    let arc = curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0, -6], "end": [0, 6]})))[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[0, 6], [-15, 6]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -6], [-15, -6]], "connect": false}));
+    let center_line = curves(&run(&mut s, "sketch.line", json!({"points": [[-20, 0], [10, 0]], "construction": true, "connect": false})))[0].clone();
+    let tip = run(&mut s, "sketch.point", json!({"point": [6, 0]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": tip, "b": arc}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": tip, "b": center_line}));
+    assert!(solved(&s));
+
+    let k = sk(&s);
+    let tip_idx = k.resolve_point(&tip).unwrap();
+    assert_eq!(k.virtual_corner_polylines(), vec![(tip_idx, vec![])]);
+    assert_eq!(k.virtual_corners(), vec![(tip_idx, vec![])]);
+
+    let has_stray_chord = |lines: &[(Vec<Vec3>, crate::view::Rgb, bool)]| {
+        let p_tip = Vec3::new(6.0, 0.0, 0.0);
+        let p_start = Vec3::new(0.0, -6.0, 0.0);
+        let p_end = Vec3::new(0.0, 6.0, 0.0);
+        lines.iter().any(|(pts, _, dashed)| {
+            *dashed
+                && pts.len() == 2
+                && ((pts[0].dist(p_tip) < 1e-6 && (pts[1].dist(p_start) < 1e-6 || pts[1].dist(p_end) < 1e-6))
+                    || (pts[1].dist(p_tip) < 1e-6 && (pts[0].dist(p_start) < 1e-6 || pts[0].dist(p_end) < 1e-6)))
+        })
+    };
+
+    let sid = s.active_sketch.unwrap();
+    let ss = s.model.state().sketch(sid).unwrap().clone();
+    let editing = crate::view::sketch_lines(&ss.sketch, &Plane::XY, true, &ss.report.curve_determined);
+    assert!(!has_stray_chord(&editing), "unexpected dashed chord while editing: {editing:?}");
+
+    run(&mut s, "sketch.finish", json!({}));
+    let ss_done = s.model.state().sketch(sid).unwrap().clone();
+    let finished = crate::view::sketch_lines(&ss_done.sketch, &Plane::XY, false, &ss_done.report.curve_determined);
+    assert!(!has_stray_chord(&finished), "unexpected dashed chord after finishing: {finished:?}");
+}
+
+/// A fillet on an arc–line corner that keeps the sharp corner as a virtual corner draws its arc
+/// extension round the arc's circle rather than as a straight chord across the fillet.
+#[test]
+fn a_fillet_on_an_arc_corner_extends_the_kept_corner_round_the_arc() {
+    use cad_values::{Plane, Vec3};
+
+    let mut s = new_sketch();
+    let arc = curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [8, 6], "id": "arc"})))[0].clone();
+    run(&mut s, "sketch.line", json!({"points": ["arc.end", [-10, 6]], "ids": ["top"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["arc.center", "arc.start", "top.end"]}));
+    // Hold the corner point transversely by a dimension so `sketch.fillet` retains it as a virtual sharp.
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "arc.end"], "type": "vertical", "value": 6}));
+
+    let f = run(&mut s, "sketch.fillet", json!({"point": "arc.end", "radius": 2}));
+    assert!(solved(&s), "{f}");
+    let corners = f["virtual_corners"].as_array().unwrap();
+    assert_eq!(corners.len(), 1, "{f}");
+
+    let k = sk(&s);
+    let corner_idx = k.point_index(corners[0].as_str().unwrap()).unwrap();
+    let vc = k.point(corner_idx).unwrap();
+    assert!(vc.dist(Vec2::new(8.0, 6.0)) < 1e-6, "{vc:?}");
+
+    let CurveKind::Arc { b: trimmed_end, .. } = k.curves[k.curve_index(&arc).unwrap()].kind else { panic!("arc") };
+    let trimmed_pos = k.point(trimmed_end).unwrap();
+    assert!(trimmed_pos.dist(vc) > 0.1, "arc end should be trimmed back from corner: {trimmed_pos:?}");
+
+    let polylines = k.virtual_corner_polylines();
+    assert_eq!(polylines.len(), 1);
+    assert_eq!(polylines[0].0, corner_idx);
+    assert_eq!(polylines[0].1.len(), 2);
+    let arc_ext = &polylines[0].1[0];
+    assert!(arc_ext.len() >= 3, "expected curved arc extension polyline, got {arc_ext:?}");
+    assert!(arc_ext.first().is_some_and(|q| q.dist(vc) < 1e-9), "{arc_ext:?}");
+    assert!(arc_ext.last().is_some_and(|q| q.dist(trimmed_pos) < 1e-9), "{arc_ext:?}");
+    assert!(arc_ext.iter().all(|q| (q.dist(Vec2::ZERO) - 10.0).abs() < 1e-6), "{arc_ext:?}");
+
+    let ss = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().clone();
+    let lines = crate::view::sketch_lines(&ss.sketch, &Plane::XY, true, &ss.report.curve_determined);
+    let expected_first = Vec3::new(vc.x, vc.y, 0.0);
+    let expected_last = Vec3::new(trimmed_pos.x, trimmed_pos.y, 0.0);
+    assert!(
+        lines.iter().any(|(pts, col, dashed)| {
+            *dashed
+                && *col == crate::view::colors::SKETCH_CONSTRUCTION
+                && pts.len() >= 3
+                && pts.first().is_some_and(|q| q.dist(expected_first) < 1e-6)
+                && pts.last().is_some_and(|q| q.dist(expected_last) < 1e-6)
+        }),
+        "expected curved dashed virtual corner extension in scene lines"
+    );
+}
+
 /// Two lines that share no end are brought to where they meet before the corner is rounded or
 /// cut (#6912, #7759, #7985). A line that stops short is extended, and one that runs past the
 /// other is cut there, losing its shorter piece; the far ends stay. Parallel lines, an end held
