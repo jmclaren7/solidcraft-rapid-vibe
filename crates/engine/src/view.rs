@@ -929,9 +929,9 @@ fn sketch_lines_in(
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
     // curves to the corner, like construction geometry.
-    for (_, ext) in sk.virtual_corners() {
-        for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+    for (_, ext) in sk.virtual_corner_polylines() {
+        for pts in ext {
+            out.push((pts.into_iter().map(|pt| plane.to_world(pt)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.

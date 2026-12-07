@@ -2172,6 +2172,16 @@ impl Sketch {
     /// Each with the extension segments from the corner to the nearest end of those curves, for
     /// drawing.
     pub fn virtual_corners(&self) -> Vec<(usize, Vec<(Vec2, Vec2)>)> {
+        self.virtual_corner_polylines()
+            .into_iter()
+            .map(|(i, lines)| (i, lines.into_iter().flat_map(|pts| pts.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect()))
+            .collect()
+    }
+
+    /// Virtual sharp corners (points used by no curve, held on two or more lines or arcs), with
+    /// each extension as one polyline from the corner to the nearer end of its curve (`[p, near]`
+    /// for a line, or sampled round the arc's circle when `p` lies past an arc's ends).
+    pub fn virtual_corner_polylines(&self) -> Vec<(usize, Vec<Vec<Vec2>>)> {
         const MAX_POINT_REFERENCES: usize = 1_000_000;
         if self.points.len() > CEILING_POINTS || self.constraints.len() > CEILING_CONSTRAINTS || self.curves.len() > MAX_POINT_REFERENCES {
             return Vec::new();
@@ -2223,17 +2233,75 @@ impl Sketch {
             let Some(p) = self.point(i) else { continue };
             let mut ext = Vec::new();
             for c in on {
-                let Some((a, b)) = self.curves.get(c).and_then(|c| c.kind.ends()) else { continue };
-                let (Some(pa), Some(pb)) = (self.point(a), self.point(b)) else { continue };
-                let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
-                // A line only needs one when the corner is beyond its ends.
-                let inside = matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. })) && {
-                    let d = pb - pa;
-                    let t = (p - pa).dot(d) / d.dot(d).max(1e-300);
-                    (0.0..=1.0).contains(&t)
-                };
-                if !inside && p.dist(near) > 1e-9 {
-                    ext.push((p, near));
+                match self.curves.get(c).map(|c| &c.kind) {
+                    Some(CurveKind::Line { a, b }) => {
+                        let (Some(pa), Some(pb)) = (self.point(*a), self.point(*b)) else { continue };
+                        let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
+                        // A line only needs one when the corner is beyond its ends.
+                        let d = pb - pa;
+                        let t = (p - pa).dot(d) / d.dot(d).max(1e-300);
+                        let inside = (0.0..=1.0).contains(&t);
+                        if !inside && p.dist(near) > 1e-9 && p.dist(near).is_finite() {
+                            ext.push(vec![p, near]);
+                        }
+                    }
+                    Some(CurveKind::Arc { c: center, a, b }) => {
+                        let (Some(pc), Some(pa), Some(pb)) = (self.point(*center), self.point(*a), self.point(*b)) else {
+                            continue;
+                        };
+                        let (va, vb, vp) = (pa - pc, pb - pc, p - pc);
+                        let (ra, rb, rp) = (va.len(), vb.len(), vp.len());
+                        if !(ra.is_finite() && rb.is_finite() && rp.is_finite()) {
+                            continue;
+                        }
+                        if ra <= 1e-12 || rb <= 1e-12 || rp <= 1e-12 {
+                            let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
+                            let dist = p.dist(near);
+                            if dist.is_finite() && dist > 1e-9 {
+                                ext.push(vec![p, near]);
+                            }
+                            continue;
+                        }
+                        let start = va.angle();
+                        let mut sweep = vb.angle() - start;
+                        while sweep <= 1e-12 {
+                            sweep += std::f64::consts::TAU;
+                        }
+                        if sweep >= std::f64::consts::TAU - 1e-9 {
+                            continue;
+                        }
+                        let half = 0.5 * sweep;
+                        let mid = start + half;
+                        let mut delta = (vp.angle() - mid).rem_euclid(std::f64::consts::TAU);
+                        if delta > std::f64::consts::PI {
+                            delta -= std::f64::consts::TAU;
+                        }
+                        let r = 0.5 * (ra + rb);
+                        let ang_tol = (1e-9 / r.max(1.0)).max(1e-11);
+                        if delta.abs() <= half + ang_tol || p.dist(pa) <= 1e-9 || p.dist(pb) <= 1e-9 {
+                            continue;
+                        }
+                        let (near, r_ext, ext_sweep) = if delta > half { (pb, rb, half - delta) } else { (pa, ra, -half - delta) };
+                        let dist = p.dist(near);
+                        if !(dist.is_finite() && dist > 1e-9) {
+                            continue;
+                        }
+                        if (rp - r_ext).abs() <= 1e-4 * (1.0 + r_ext) && ext_sweep.abs() > 1e-9 {
+                            let mut pts = Seg2::Arc { center: pc, radius: r_ext, start: mid + delta, sweep: ext_sweep }.polyline(1e-3);
+                            if let Some(first) = pts.first_mut() {
+                                *first = p;
+                            }
+                            if let Some(last) = pts.last_mut() {
+                                *last = near;
+                            }
+                            if pts.iter().all(|q| q.is_finite()) {
+                                ext.push(pts);
+                            }
+                        } else {
+                            ext.push(vec![p, near]);
+                        }
+                    }
+                    _ => {}
                 }
             }
             out.push((i, ext));
