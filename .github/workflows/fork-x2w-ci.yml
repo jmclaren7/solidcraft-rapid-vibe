@@ -82,8 +82,11 @@ jobs:
           fi
 
           if command -v sccache >/dev/null 2>&1; then
-            echo "RUSTC_WRAPPER=sccache" >> "${GITHUB_ENV}"
-            echo "Enabled RUSTC_WRAPPER=sccache"
+            {
+              echo "RUSTC_WRAPPER=sccache"
+              echo "SCCACHE_CACHE_SIZE=50G"
+            } >> "${GITHUB_ENV}"
+            echo "Enabled RUSTC_WRAPPER=sccache (SCCACHE_CACHE_SIZE=50G)"
           fi
 
           echo "Using persistent CARGO_TARGET_DIR=${TARGET_DIR}"
