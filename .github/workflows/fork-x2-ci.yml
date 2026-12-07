@@ -1,0 +1,186 @@
+name: Fork CI (x2)
+
+# Fork-only CI workflow running on the self-hosted Windows runner (`x2`).
+# Kept in a separate file from upstream's `ci.yml` to avoid merge conflicts.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Check mode to run on x2"
+        type: choice
+        default: fast
+        options:
+          - probe
+          - fast
+          - ci
+          - check
+          - test
+      packages:
+        description: "Space-separated crate names for 'test' or 'fast' (optional)"
+        type: string
+        default: ""
+      extra_args:
+        description: "Extra arguments passed to the selected cargo/xtask command (optional)"
+        type: string
+        default: ""
+
+concurrency:
+  group: fork-x2-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x2:
+    name: x2 (${{ github.event.inputs.mode || 'fast' }})
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure persistent Cargo cache and PATH
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path $cargoBin) {
+            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$cargoBin;$env:PATH"
+          }
+          $baseCache = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE ".cache" }
+          $targetDir = Join-Path $baseCache "solidcraft-x2-target"
+          New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+          "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TERM_COLOR=always" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUST_BACKTRACE=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using persistent CARGO_TARGET_DIR=$targetDir"
+
+      - name: Runner environment probe
+        run: |
+          $ErrorActionPreference = "Continue"
+          Write-Host "=== Host & Hardware ==="
+          Write-Host "Runner Name: $env:RUNNER_NAME"
+          Write-Host "Computer:    $env:COMPUTERNAME"
+          Write-Host "OS:          $([System.Environment]::OSVersion.VersionString)"
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $mem = Get-CimInstance Win32_ComputerSystem
+          Write-Host "CPU:         $($cpu.Name) ($($cpu.NumberOfCores) cores / $($cpu.NumberOfLogicalProcessors) threads)"
+          Write-Host "RAM:         $([math]::Round($mem.TotalPhysicalMemory / 1GB, 1)) GB"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}} | Format-Table -AutoSize
+
+          Write-Host "=== Toolchain Check ==="
+          foreach ($cmd in @("git", "rustup", "rustc", "cargo", "python", "python3", "py", "sccache", "lld-link")) {
+            $found = Get-Command $cmd -ErrorAction SilentlyContinue
+            if ($found) {
+              $ver = ""
+              try { $ver = (& $cmd --version 2>&1 | Select-Object -First 1) } catch {}
+              Write-Host ("  [OK] {0,-10} {1} ({2})" -f $cmd, $ver, $found.Source)
+            } else {
+              Write-Host ("  [--] {0,-10} not found on PATH" -f $cmd)
+            }
+          }
+          $nextest = Get-Command cargo-nextest -ErrorAction SilentlyContinue
+          if ($nextest) {
+            Write-Host "  [OK] nextest    $(& cargo nextest --version 2>&1 | Select-Object -First 1)"
+          } else {
+            Write-Host "  [--] nextest    not installed (xtask will fall back to cargo test)"
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property displayName
+            if ($vs) { Write-Host "  [OK] MSVC       $vs" } else { Write-Host "  [--] MSVC       VC.Tools.x86.x64 component not detected" }
+          } else {
+            Write-Host "  [--] MSVC       vswhere.exe not found"
+          }
+
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            "RUSTC_WRAPPER=sccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled RUSTC_WRAPPER=sccache"
+          }
+
+      - name: Verify Rust toolchain from rust-toolchain.toml
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw "cargo is not installed or not on PATH on runner x2. Please install rustup (https://rustup.rs)."
+          }
+          rustc --version
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Fetch origin/main for merge-base comparison
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git fetch origin main --depth=50 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git fetch origin main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run check mode
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        env:
+          CHECK_MODE: ${{ github.event.inputs.mode || 'fast' }}
+          CHECK_PACKAGES: ${{ github.event.inputs.packages || '' }}
+          CHECK_EXTRA_ARGS: ${{ github.event.inputs.extra_args || '' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $extra = @()
+          if ($env:CHECK_EXTRA_ARGS.Trim()) {
+            $extra = $env:CHECK_EXTRA_ARGS.Trim() -split '\s+'
+          }
+          $pkgArgs = @()
+          if ($env:CHECK_PACKAGES.Trim()) {
+            foreach ($p in ($env:CHECK_PACKAGES.Trim() -split '\s+')) {
+              $pkgArgs += @("-p", $p)
+            }
+          }
+
+          switch ($env:CHECK_MODE) {
+            "fast" {
+              Write-Host "Running: cargo xtask fmt --check"
+              & cargo xtask fmt --check
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              $cmdArgs = @("xtask", "fast", "--base", "origin/main") + $pkgArgs + $extra
+              Write-Host "Running: cargo $($cmdArgs -join ' ')"
+              & cargo @cmdArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            "ci" {
+              $cmdArgs = @("xtask", "ci", "--base", "origin/main") + $extra
+              Write-Host "Running: cargo $($cmdArgs -join ' ')"
+              & cargo @cmdArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            "check" {
+              $cmdArgs = @("check", "--workspace", "--all-targets") + $pkgArgs + $extra
+              Write-Host "Running: cargo $($cmdArgs -join ' ')"
+              & cargo @cmdArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            "test" {
+              if ($pkgArgs.Count -eq 0) {
+                $cmdArgs = @("xtask", "test") + $extra
+              } else {
+                $cmdArgs = @("test") + $pkgArgs + $extra
+              }
+              Write-Host "Running: cargo $($cmdArgs -join ' ')"
+              & cargo @cmdArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            default {
+              throw "Unknown mode: $env:CHECK_MODE"
+            }
+          }
