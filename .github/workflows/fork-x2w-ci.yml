@@ -1,0 +1,188 @@
+name: Fork CI (x2w)
+
+# Fork-only CI workflow running on the self-hosted WSL2 Linux runner (`x2w`).
+# Kept in a separate file from upstream's `ci.yml` to avoid merge conflicts.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Check mode to run on x2w"
+        type: choice
+        default: fast
+        options:
+          - probe
+          - fast
+          - ci
+          - check
+          - test
+      packages:
+        description: "Space-separated crate names for 'test', 'check', or 'fast' (optional)"
+        type: string
+        default: ""
+      extra_args:
+        description: "Extra arguments passed to the selected cargo/xtask command (optional)"
+        type: string
+        default: ""
+
+concurrency:
+  group: fork-x2w-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x2w:
+    name: x2w (${{ github.event.inputs.mode || 'fast' }})
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure persistent Cargo cache, PATH, and fast linker
+        run: |
+          set -euo pipefail
+          if [ -d "${HOME}/.cargo/bin" ]; then
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          fi
+          if [ -n "${CARGO_HOME:-}" ] && [ -d "${CARGO_HOME}/bin" ]; then
+            echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+            export PATH="${CARGO_HOME}/bin:${PATH}"
+          fi
+
+          TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
+          mkdir -p "${TARGET_DIR}"
+          {
+            echo "CARGO_TARGET_DIR=${TARGET_DIR}"
+            echo "CARGO_TERM_COLOR=always"
+            echo "RUST_BACKTRACE=1"
+          } >> "${GITHUB_ENV}"
+
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            {
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+            } >> "${GITHUB_ENV}"
+            echo "Enabled fast linker: clang + mold"
+          elif command -v clang >/dev/null 2>&1 && command -v lld >/dev/null 2>&1; then
+            {
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+            } >> "${GITHUB_ENV}"
+            echo "Enabled fast linker: clang + lld"
+          fi
+
+          if command -v sccache >/dev/null 2>&1; then
+            echo "RUSTC_WRAPPER=sccache" >> "${GITHUB_ENV}"
+            echo "Enabled RUSTC_WRAPPER=sccache"
+          fi
+
+          echo "Using persistent CARGO_TARGET_DIR=${TARGET_DIR}"
+
+      - name: Runner environment probe
+        run: |
+          set -euo pipefail
+          echo "=== Host and Hardware ==="
+          echo "Runner Name: ${RUNNER_NAME:-unknown}"
+          echo "Hostname:    $(hostname)"
+          echo "User:        $(id -un) ($(id -u):$(id -g))"
+          echo "Kernel:      $(uname -a)"
+          echo "CPUs:        $(nproc) logical threads"
+          free -h
+          echo "Target Dir:  ${CARGO_TARGET_DIR}"
+          df -hT "${CARGO_TARGET_DIR}"
+
+          echo ""
+          echo "=== Toolchain Check ==="
+          for cmd in git rustup rustc cargo python3 clang gcc mold lld sccache cargo-nextest pkg-config cmake; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+              ver="$("$cmd" --version 2>&1 | head -n 1 || true)"
+              printf "  [OK] %-14s %s (%s)\n" "$cmd" "$ver" "$(command -v "$cmd")"
+            else
+              printf "  [--] %-14s not found\n" "$cmd"
+            fi
+          done
+
+      - name: Verify Rust toolchain from rust-toolchain.toml
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        run: |
+          set -euo pipefail
+          command -v cargo >/dev/null 2>&1 || {
+            echo "ERROR: cargo not found on PATH on runner x2w."
+            exit 1
+          }
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Fetch origin/main for merge-base comparison
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+
+      - name: Run check mode
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        env:
+          CHECK_MODE: ${{ github.event.inputs.mode || 'fast' }}
+          CHECK_PACKAGES: ${{ github.event.inputs.packages || '' }}
+          CHECK_EXTRA_ARGS: ${{ github.event.inputs.extra_args || '' }}
+        run: |
+          set -euo pipefail
+          PKG_ARGS=()
+          if [ -n "${CHECK_PACKAGES// }" ]; then
+            for p in ${CHECK_PACKAGES}; do
+              PKG_ARGS+=("-p" "$p")
+            done
+          fi
+          EXTRA_ARGS=()
+          if [ -n "${CHECK_EXTRA_ARGS// }" ]; then
+            read -r -a EXTRA_ARGS <<< "${CHECK_EXTRA_ARGS}"
+          fi
+
+          case "${CHECK_MODE}" in
+            fast)
+              echo "Running: cargo xtask fmt --check"
+              cargo xtask fmt --check
+              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
+              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+              ;;
+            ci)
+              echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}"
+              cargo xtask ci --base origin/main "${EXTRA_ARGS[@]}"
+              ;;
+            check)
+              if [ ${#PKG_ARGS[@]} -eq 0 ]; then
+                echo "Running: cargo check --workspace --all-targets ${EXTRA_ARGS[*]}"
+                cargo check --workspace --all-targets "${EXTRA_ARGS[@]}"
+              else
+                echo "Running: cargo check --all-targets ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
+                cargo check --all-targets "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+              fi
+              ;;
+            test)
+              if [ ${#PKG_ARGS[@]} -eq 0 ]; then
+                echo "Running: cargo xtask test ${EXTRA_ARGS[*]}"
+                cargo xtask test "${EXTRA_ARGS[@]}"
+              elif command -v cargo-nextest >/dev/null 2>&1; then
+                echo "Running: cargo nextest run ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
+                cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+              else
+                echo "Running: cargo test ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
+                cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+              fi
+              ;;
+            *)
+              echo "ERROR: Unknown mode '${CHECK_MODE}'"
+              exit 1
+              ;;
+          esac
