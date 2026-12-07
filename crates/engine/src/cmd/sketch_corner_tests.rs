@@ -570,7 +570,7 @@ fn a_point_on_an_arc_and_a_line_draws_no_stray_extension() {
     assert_eq!(k.virtual_corner_polylines(), vec![(tip_idx, vec![])]);
     assert_eq!(k.virtual_corners(), vec![(tip_idx, vec![])]);
 
-    let has_stray_chord = |lines: &[(Vec<Vec3>, crate::view::Rgb, bool)]| {
+    let has_stray_chord = |lines: &[(Vec<Vec3>, solidcraft_viewport::Rgb, bool)]| {
         let p_tip = Vec3::new(6.0, 0.0, 0.0);
         let p_start = Vec3::new(0.0, -6.0, 0.0);
         let p_end = Vec3::new(0.0, 6.0, 0.0);
