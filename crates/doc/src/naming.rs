@@ -311,10 +311,13 @@ impl Drop for NameCell {
 }
 
 pub use crate::history_names::names_split_piece;
+pub(crate) use crate::name_lookup::successor_edge_filtered;
 pub use crate::name_lookup::{
     EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
     locate_face_on_body, locate_one, locate_vertex, successor_edge,
 };
+#[cfg(test)]
+pub(crate) use crate::name_lookup::{locate_projected_edge_calls, reset_locate_projected_edge_calls};
 pub use crate::piece_names::parent_piece;
 
 /// Deeper chains than this are named by position only (bounded work and stack).

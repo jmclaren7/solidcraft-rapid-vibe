@@ -311,9 +311,26 @@ pub(crate) fn locate_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Re
     locate_projected_edge_from(b, &b.name, name, near)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCATE_PROJECTED_EDGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_locate_projected_edge_calls() {
+    LOCATE_PROJECTED_EDGE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn locate_projected_edge_calls() -> usize {
+    LOCATE_PROJECTED_EDGE_CALLS.with(|c| c.get())
+}
+
 /// As [`locate_projected_edge`], retaining the saved source body's name when Project searches
 /// surviving bodies after a join. Align ordinals alone never identify which aligned body was picked.
 pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    #[cfg(test)]
+    LOCATE_PROJECTED_EDGE_CALLS.with(|c| c.set(c.get() + 1));
     locate_edge(b, name, near).or_else(|miss| {
         recover_numbered_projected_edge(b, name, near)
             .or_else(|| recover_blend_numbered_edge(b, name, near))
@@ -1186,6 +1203,12 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
 /// edge another feature covered: never an edge against another feature's face. Never a seam where
 /// a round meets a wall tangent (#775). The caller says the name moved.
 pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
+    successor_edge_filtered(b, name, near, dir, |edge| taken.contains(&edge))
+}
+
+/// Like [`successor_edge`], querying `is_taken(edge)` only once a candidate edge has passed the
+/// geometric checks and would improve on the best match so far.
+pub(crate) fn successor_edge_filtered(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, mut is_taken: impl FnMut(usize) -> bool) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| solidcraft_kernel::directions_parallel(a, b, 1e-3);
     if !parallel(dir, dir) || legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
@@ -1205,13 +1228,16 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
             pairs.push((x, y));
         }
     }
+    if pairs.is_empty() {
+        return None;
+    }
     // The two faces still meet: the edge was split, or is numbered among others between them, and
     // which of those the blend meant is not this guess's to make (#13332).
     let between = |fa: u32, fb: u32, (x, y): (&str, &str)| {
         (answers(fa as usize, x) && answers(fb as usize, y)) || (answers(fa as usize, y) && answers(fb as usize, x))
     };
     let still_meet = (0..topology.edge_count()).any(|i| topology.edge_face_pair(i).is_some_and(|[fa, fb]| pairs.iter().any(|&p| between(fa, fb, p))));
-    if pairs.is_empty() || still_meet {
+    if still_meet {
         return None;
     }
     // Face `f` answers to a face of the name, and face `g` was made by the same feature: the
@@ -1233,7 +1259,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let mut best: Option<(f64, usize)> = None;
     for i in 0..topology.edge_count() {
         let Some([fa, fb]) = topology.edge_face_pair(i) else { continue };
-        if taken.contains(&i) || !named(fa, fb) || !crease(fa, fb) {
+        if !named(fa, fb) || !crease(fa, fb) {
             continue;
         }
         // A straight edge along `dir`, read from its exact curve.
@@ -1242,7 +1268,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
             continue;
         }
         let Some(dist) = solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten() else { continue };
-        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) && !is_taken(i) {
             best = Some((dist, i));
         }
     }

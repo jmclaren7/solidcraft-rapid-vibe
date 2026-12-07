@@ -32,10 +32,11 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Source | Issue | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|---|
-| _None yet_ | — | — | — | — | — | GitHub Issues enabled on fork |
+| upstream | [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928) | Chamfer: a chamfer whose stored edge names no longer resolve now takes 7.7 s instead of 0.3 s to fail (62 edges, likely since #26875) | #1 | blocked | 2026-12-07 | Cached blend edge name lookups (`BlendEdgeCache`, `successor_edge_filtered`, `blend_edges_by_name`, dialog refill); blocked on `x2` runner missing `rustup`/`cargo`/`MSVC` on PATH under `NT AUTHORITY\NETWORK SERVICE` |
 
 ## Recent Automation Runs
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-07 — Issue Builder (`#27928`, blocked on `x2` toolchain):** Selected upstream issue [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928), implemented O(N) blend edge lookup caching + regression tests in PR #1 (`rustfmt --edition 2024 --check` passed locally), but `Fork CI (x2)` failed at `Verify Rust toolchain from rust-toolchain.toml` (`cargo not found on PATH on runner x2` under `NT AUTHORITY\NETWORK SERVICE`). Left PR #1 open as draft labeled `blocked`.
 - **2026-12-06 — Initial setup:** Enabled fork GitHub Issues, created tracking labels (`fork-goal`, `upstream-pr`, `upstream-issue`, `automated`, `blocked`), fast-forwarded `main` to upstream `e73866e26c`, and initialized `FORK_STATUS.md`.

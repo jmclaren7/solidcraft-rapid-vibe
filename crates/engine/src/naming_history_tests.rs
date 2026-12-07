@@ -903,6 +903,55 @@ fn a_blend_on_a_cut_moved_off_a_wall_takes_the_corners_that_replaced_its_edges()
     assert!(solid_at(&s, [39.9, 15.0, 9.9]), "the block's top right edge stays sharp");
 }
 
+/// #27928: when a chamfer has kept edges, replaced edges (from a pocket moved off a wall), and
+/// genuinely missing edges (from a deleted cut), `lost_blend_picks` reports only the missing ones
+/// and `blend_edges_by_name` agrees with `blend_edge_by_name` at every pick.
+#[test]
+fn a_blend_with_replaced_and_missing_edges_keeps_consistent_lost_and_dialog_picks() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "pocket_x", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 10], "p1": [50, 20]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "pocket_x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "20 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "NotchSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 3], "p1": [10, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "NotchSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Notch"}));
+
+    let picks = [[30.0, 10.0, 7.5], [30.0, 20.0, 7.5], [40.0, 10.0, 7.5], [40.0, 20.0, 7.5], [5.0, 3.0, 7.5], [10.0, 8.0, 7.5], [0.0, 0.0, 5.0]];
+    run(&mut s, "solid.chamfer", json!({"edges": picks, "distance": 0.5, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+
+    change(&mut s, "pocket_x", "12 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "NotchSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(reselect(&s, "Bevel").is_some(), "{:?}", error(&s, "Bevel"));
+
+    let bevel = s.doc.find_feature("Bevel").cloned().unwrap();
+    let edges = match &bevel.kind {
+        solidcraft_doc::FeatureKind::Chamfer { edges, .. } => edges.clone(),
+        _ => panic!("expected chamfer"),
+    };
+    run(&mut s, "timeline.roll_to", json!({"feature": "Notch"}));
+    let st = s.model.state();
+    let lost = solidcraft_doc::lost_blend_picks(&s.doc, &st, &bevel).unwrap();
+    assert_eq!(lost, vec![4, 5]);
+    let body = &st.bodies[0];
+    let all = solidcraft_doc::blend_edges_by_name(body, &bevel, &edges);
+    assert_eq!(all.len(), picks.len());
+    for (i, hit) in all.iter().enumerate() {
+        assert_eq!(hit.map(|h| h.edge), solidcraft_doc::blend_edge_by_name(body, &bevel, &edges, i).map(|h| h.edge));
+        assert_eq!(hit.is_none(), lost.contains(&i), "pick {i}");
+    }
+    run(&mut s, "timeline.roll_to", json!({}));
+}
+
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
 fn listed(s: &mut Session, body: &str) -> Vec<(String, bool, [f64; 3])> {
     let v = run(s, "model.faces", json!({"body": body}));

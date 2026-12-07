@@ -13971,7 +13971,8 @@ pub(crate) fn blend_edges_on(
     let mut lost = Vec::new();
     // The edges lost names were moved to (see `replaced_blend_edge`).
     let mut replaced: Vec<usize> = Vec::new();
-    for &i in idx {
+    let mut cache = BlendEdgeCache::new(mb, f, edges, idx);
+    for (pos, &i) in idx.iter().enumerate() {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
             // An edge picked without a name: by its point. A pick on the axis of a round must not
@@ -14014,7 +14015,7 @@ pub(crate) fn blend_edges_on(
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
                 .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
         };
-        let Some(hit) = named.and_then(|n| crate::name_lookup::locate_projected_edge(mb, n, p).ok()) else {
+        let Some(hit) = named.and_then(|_| cache.locate(pos)) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
             // pieces. Every piece is blended, as a pick made today stores one name per piece.
             let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_edge(mb, n, p)) else {
@@ -14038,7 +14039,7 @@ pub(crate) fn blend_edges_on(
                     }
                 }
                 // Both faces are still there but no longer meet: the edge that took its place.
-                if let Some(hit) = replaced_blend_edge(mb, f, edges, idx, i, &replaced) {
+                if let Some(hit) = replaced_blend_edge(&mut cache, i, &replaced) {
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
@@ -14110,32 +14111,98 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     Ok(lost)
 }
 
-/// The edge that took the place of blend `f`'s edge `i` (of those in `idx`, picked at `edges`)
-/// on body `mb` when its stored name finds nothing although both its faces are still there (see
-/// [`crate::naming::successor_edge`]): never an edge another of the blend's names still finds,
-/// nor one in `replaced`, which earlier lost names took.
-fn replaced_blend_edge(
-    mb: &ModelBody,
-    f: &Feature,
-    edges: &[crate::Position],
-    idx: &[usize],
-    i: usize,
-    replaced: &[usize],
-) -> Option<crate::naming::EdgeHit> {
-    let pick = |j: usize| edges.get(j).map(|p| p.0);
-    let p = pick(i)?;
-    let name = trusted_edge_name(f, i, p)?;
-    let dir = f.edge_refs.get(i)?.dir;
-    let mut taken: Vec<usize> = idx
-        .iter()
-        .filter(|j| **j != i)
-        .filter_map(|j| {
-            let q = pick(*j)?;
-            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, *j, q)?, q).ok().map(|h| h.edge)
-        })
-        .collect();
-    taken.extend_from_slice(replaced);
-    crate::naming::successor_edge(mb, name, p, dir, &taken)
+/// Cached `locate_projected_edge` results across a blend's edge picks on `mb`, populated once per
+/// pick and materialized into a sorted `taken_edges` index only if `replaced_blend_edge` finds a
+/// geometric successor candidate.
+struct BlendEdgeCache<'a> {
+    mb: &'a ModelBody,
+    f: &'a Feature,
+    edges: &'a [crate::Position],
+    idx: &'a [usize],
+    located: Vec<Option<Option<crate::naming::EdgeHit>>>,
+    taken_edges: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> BlendEdgeCache<'a> {
+    fn new(mb: &'a ModelBody, f: &'a Feature, edges: &'a [crate::Position], idx: &'a [usize]) -> Self {
+        Self { mb, f, edges, idx, located: vec![None; idx.len()], taken_edges: None }
+    }
+
+    fn record_miss(&mut self, pos: usize) {
+        if let Some(slot) = self.located.get_mut(pos) {
+            *slot = Some(None);
+        }
+    }
+
+    fn locate(&mut self, pos: usize) -> Option<crate::naming::EdgeHit> {
+        if let Some(Some(cached)) = self.located.get(pos).copied() {
+            return cached;
+        }
+        let &i = self.idx.get(pos)?;
+        let hit = self
+            .edges
+            .get(i)
+            .map(|p| p.0)
+            .and_then(|p| trusted_edge_name(self.f, i, p).and_then(|n| crate::name_lookup::locate_projected_edge(self.mb, n, p).ok()));
+        if let Some(slot) = self.located.get_mut(pos) {
+            *slot = Some(hit);
+        }
+        hit
+    }
+
+    fn is_taken(&mut self, i: usize, replaced: &[usize], edge: usize) -> bool {
+        if replaced.contains(&edge) {
+            return true;
+        }
+        if self.taken_edges.is_none() {
+            let mut pairs = Vec::new();
+            for pos in 0..self.idx.len() {
+                let Some(&j) = self.idx.get(pos) else { continue };
+                if let Some(hit) = self.locate(pos) {
+                    pairs.push((hit.edge, j));
+                }
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+            self.taken_edges = Some(pairs);
+        }
+        let Some(taken) = self.taken_edges.as_deref() else { return false };
+        let start = taken.partition_point(|&(e, _)| e < edge);
+        taken.get(start..).is_some_and(|rest| rest.iter().take_while(|&&(e, _)| e == edge).any(|&(_, j)| j != i))
+    }
+}
+
+/// The edge that took the place of blend `f`'s edge `i` (of those in `cache.idx`, picked at
+/// `cache.edges`) on body `cache.mb` when its stored name finds nothing although both its faces are
+/// still there (see [`crate::naming::successor_edge`]): never an edge another of the blend's names
+/// still finds, nor one in `replaced`, which earlier lost names took.
+fn replaced_blend_edge(cache: &mut BlendEdgeCache<'_>, i: usize, replaced: &[usize]) -> Option<crate::naming::EdgeHit> {
+    let p = cache.edges.get(i)?.0;
+    let name = trusted_edge_name(cache.f, i, p)?;
+    let dir = cache.f.edge_refs.get(i)?.dir;
+    crate::naming::successor_edge_filtered(cache.mb, name, p, dir, |edge| cache.is_taken(i, replaced, edge))
+}
+
+/// Where blend `f` finds each of its edges (`0..edges.len()`) on body `mb` by its stored name, as
+/// evaluating it does: the named edge, or, when the name finds nothing although both its faces are
+/// still there, the edge that took its place.
+pub fn blend_edges_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]) -> Vec<Option<crate::naming::EdgeHit>> {
+    let all: Vec<usize> = (0..edges.len()).collect();
+    let mut cache = BlendEdgeCache::new(mb, f, edges, &all);
+    let mut replaced = Vec::new();
+    let mut out = Vec::with_capacity(edges.len());
+    for i in 0..edges.len() {
+        if let Some(hit) = cache.locate(i) {
+            out.push(Some(hit));
+            continue;
+        }
+        let hit = replaced_blend_edge(&mut cache, i, &replaced);
+        if let Some(hit) = hit {
+            replaced.push(hit.edge);
+        }
+        out.push(hit);
+    }
+    out
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it
@@ -14150,15 +14217,17 @@ pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position]
     }
     // Lost names before this one take their replacements first, as evaluating the blend does.
     let all: Vec<usize> = (0..edges.len()).collect();
+    let mut cache = BlendEdgeCache::new(mb, f, edges, &all);
+    cache.record_miss(i);
     let mut replaced = Vec::new();
     for j in 0..i {
-        let Some(q) = edges.get(j).map(|q| q.0) else { continue };
-        let lost = trusted_edge_name(f, j, q).is_some_and(|n| crate::name_lookup::locate_projected_edge(mb, n, q).is_err());
-        if lost && let Some(hit) = replaced_blend_edge(mb, f, edges, &all, j, &replaced) {
+        if cache.locate(j).is_none()
+            && let Some(hit) = replaced_blend_edge(&mut cache, j, &replaced)
+        {
             replaced.push(hit.edge);
         }
     }
-    replaced_blend_edge(mb, f, edges, &all, i, &replaced)
+    replaced_blend_edge(&mut cache, i, &replaced)
 }
 
 /// Whether an earlier step places this body's definition or one of its source bodies whole.
@@ -32137,6 +32206,181 @@ mod blend_reference_hardening_tests {
         assert_eq!(edge_maker_ids("F5:blend(F2:side:l1|F2:top)|F4:top"), vec![2, 4, 5]);
         assert_eq!(edge_maker_ids("F2:side:l1@F7.1|F2:top@F7.1"), vec![2, 7]);
         assert_eq!(edge_maker_ids("F3:inner(F2:side:l1)|F3:inner(F2:top)"), vec![2, 3]);
+    }
+
+    /// #27928: `blend_edges_on`, `lost_blend_picks`, and `blend_edges_by_name` must never do
+    /// O(N^2) `locate_projected_edge` lookups when many stored edge names no longer resolve.
+    #[test]
+    fn blend_edges_on_and_by_name_never_repeat_edge_lookups_across_lost_picks() {
+        let mut doc = Document::new("chamfer-lost-edges");
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "40".into(),
+                    width: "30".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mb = model.state().bodies[0].clone();
+        let _ = crate::naming::names(&mb);
+
+        let n = 64usize;
+        let pts: Vec<Vec3> = (0..n).map(|k| Vec3::new(1.0 + (k as f64) * 0.25, 0.0, 5.0)).collect();
+        let edges: Vec<crate::Position> = pts.iter().copied().map(crate::Position).collect();
+        let mut chamfer = Feature {
+            id: block + 1,
+            name: "Chamfer1".into(),
+            kind: FeatureKind::Chamfer {
+                edges: edges.clone(),
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            },
+            ..Feature::default()
+        };
+        chamfer.edge_names = vec![format!("F{block}:top|F999:side:missing"); n];
+        chamfer.edge_refs = vec![EdgeRef { dir: Vec3::Z, min: Vec3::ZERO, max: Vec3::new(40.0, 30.0, 10.0) }; n];
+        let idx: Vec<usize> = (0..n).collect();
+
+        // Failing eagerly (`collect_lost = false`) stops on the first missing edge without scanning
+        // the remaining 63 edges when no geometric successor candidate exists.
+        crate::naming::reset_locate_projected_edge_calls();
+        let err = blend_edges_on(&doc, &mb, &chamfer, &edges, &idx, false, true, false).err().expect("missing edge fails");
+        assert!(matches!(err, DocError::Reselect { .. }), "{err}");
+        assert_eq!(crate::naming::locate_projected_edge_calls(), 1);
+
+        // Collecting every lost pick (`collect_lost = true`) checks each edge at most once.
+        crate::naming::reset_locate_projected_edge_calls();
+        let collected = blend_edges_on(&doc, &mb, &chamfer, &edges, &idx, false, true, true).unwrap();
+        assert_eq!(collected.lost, idx);
+        assert_eq!(crate::naming::locate_projected_edge_calls(), n);
+
+        // Edit dialog resolution checks each edge at most once across all N picks.
+        crate::naming::reset_locate_projected_edge_calls();
+        let by_name = blend_edges_by_name(&mb, &chamfer, &edges);
+        assert!(by_name.iter().all(Option::is_none));
+        assert_eq!(crate::naming::locate_projected_edge_calls(), n);
+    }
+
+    /// #27928: when replaced edges actually invoke `successor_edge_filtered`'s taken-edge check,
+    /// `blend_edges_on`, `blend_edges_by_name`, and `blend_edge_by_name` agree and stay O(N).
+    #[test]
+    fn blend_successor_lookup_caches_taken_edges_across_many_replaced_picks() {
+        let mut doc = Document::new("chamfer-successor-cache");
+        doc.set_param("cut_x", "0", Some("mm"), None).unwrap();
+        let _block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "100".into(),
+                    width: "80".into(),
+                    height: "20".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Block"),
+            )
+            .unwrap();
+        let mut pts: Vec<Vec3> = Vec::new();
+        for p in 0..4 {
+            let y0 = 10.0 + (p as f64) * 18.0;
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: [Expr::from("cut_x"), Expr::from(format!("{y0}")), Expr::from("5")],
+                    length: "20".into(),
+                    width: "10".into(),
+                    height: "12".into(),
+                    operation: Operation::Cut,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Pocket{p}")),
+            )
+            .unwrap();
+            // Two corners on the x = 0 wall (will be replaced when cut_x moves to 10) and two inside.
+            pts.push(Vec3::new(0.0, y0, 10.0));
+            pts.push(Vec3::new(0.0, y0 + 10.0, 10.0));
+            pts.push(Vec3::new(20.0, y0, 10.0));
+            pts.push(Vec3::new(20.0, y0 + 10.0, 10.0));
+        }
+        // Add the block's four outer vertical corners as kept edges too.
+        pts.extend([Vec3::new(0.0, 0.0, 10.0), Vec3::new(100.0, 0.0, 10.0), Vec3::new(100.0, 80.0, 10.0), Vec3::new(0.0, 80.0, 10.0)]);
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st_before = model.state();
+
+        let edges: Vec<crate::Position> = pts.iter().copied().map(crate::Position).collect();
+        let mut chamfer = Feature {
+            id: 999,
+            name: "ChamferAll".into(),
+            kind: FeatureKind::Chamfer {
+                edges: edges.clone(),
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            },
+            ..Feature::default()
+        };
+        chamfer.edge_names = edge_names_for(&st_before, &None, &pts);
+        chamfer.edge_refs = edge_refs(&st_before, &None, &pts);
+        assert_eq!(chamfer.edge_names.len(), pts.len());
+
+        // Move every pocket off the x = 0 wall so 8 edges must be replaced by successor edges.
+        doc.set_param("cut_x", "10", Some("mm"), None).unwrap();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let mb = model.state().bodies[0].clone();
+        let idx: Vec<usize> = (0..pts.len()).collect();
+
+        crate::naming::reset_locate_projected_edge_calls();
+        let resolved = blend_edges_on(&doc, &mb, &chamfer, &edges, &idx, false, true, false).unwrap();
+        assert_eq!(resolved.points.len(), pts.len());
+        assert!(
+            crate::naming::locate_projected_edge_calls() <= pts.len(),
+            "expected <= {} calls, got {}",
+            pts.len(),
+            crate::naming::locate_projected_edge_calls()
+        );
+
+        crate::naming::reset_locate_projected_edge_calls();
+        let all_hits = blend_edges_by_name(&mb, &chamfer, &edges);
+        assert!(
+            crate::naming::locate_projected_edge_calls() <= pts.len(),
+            "expected <= {} calls, got {}",
+            pts.len(),
+            crate::naming::locate_projected_edge_calls()
+        );
+        assert_eq!(all_hits.iter().filter(|h| h.is_some()).count(), pts.len());
+
+        // Single-index `blend_edge_by_name` matches `blend_edges_by_name` at every pick and stays O(N).
+        for (i, batch_hit) in all_hits.iter().enumerate() {
+            crate::naming::reset_locate_projected_edge_calls();
+            let single = blend_edge_by_name(&mb, &chamfer, &edges, i);
+            assert!(
+                crate::naming::locate_projected_edge_calls() <= pts.len(),
+                "index {i}: expected <= {} calls, got {}",
+                pts.len(),
+                crate::naming::locate_projected_edge_calls()
+            );
+            assert_eq!(single.map(|h| h.edge), batch_hit.map(|h| h.edge), "index {i} edge mismatch");
+        }
     }
 }
 
