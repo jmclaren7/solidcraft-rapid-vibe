@@ -1,0 +1,40 @@
+# SolidCraft Rapid Vibe — Fork Status & Automation Log
+
+This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft-rapid-vibe`**, a fork of **`tangency-labs/solidcraft`**.
+
+## Conventions
+
+- **Upstream remote:** `https://github.com/tangency-labs/solidcraft.git` (`main`)
+- **Merge strategy:** Merge `upstream/main` into `main` (never force-push `main`). Develop changes on short-lived branches, open a fork PR, and auto-merge into `main` once checks pass.
+- **GitHub Labels (on `jmclaren7/solidcraft-rapid-vibe`):**
+  - `fork-goal` — Custom goals/features for this fork (highest priority for the builder).
+  - `upstream-pr` — Harvested or evaluated upstream PRs.
+  - `upstream-issue` — Fixes/features addressing valid upstream issues.
+  - `automated` — PRs or issues created/handled by scheduled automation.
+  - `blocked` — Blocked on conflicts, failing checks, or needing human review.
+
+## Upstream Sync State
+
+- **Last synced upstream commit:** `e73866e26c6aaaa7bc4f1f26bdd104d3e2a02707` (`Merge #27684: Kernel layer: geom's knot splits, span search, tensor point, fill solves and interpolation come from cad-nurbs`)
+- **Last synced date:** 2026-12-06
+- **Sync method:** Fast-forward baseline catch-up (+5,134 commits from `e5d8528d1d`)
+
+## Harvested Upstream PRs
+
+> Status values: `merged` (pulled into fork ahead of upstream), `superseded-by-upstream` (now in `upstream/main`), `skipped` (evaluated and passed over — avoid retrying unless updated), `blocked`.
+
+| Upstream PR | Title | Fork PR | Status | Date | Notes |
+|---|---|---|---|---|---|
+| _None yet_ | — | — | — | — | Baseline synced to upstream `e73866e26c` |
+
+## Addressed Issues (Fork & Upstream)
+
+| Source | Issue | Title | Fork PR | Status | Date | Notes |
+|---|---|---|---|---|---|---|
+| _None yet_ | — | — | — | — | — | GitHub Issues enabled on fork |
+
+## Recent Automation Runs
+
+_(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
+
+- **2026-12-06 — Initial setup:** Enabled fork GitHub Issues, created tracking labels (`fork-goal`, `upstream-pr`, `upstream-issue`, `automated`, `blocked`), fast-forwarded `main` to upstream `e73866e26c`, and initialized `FORK_STATUS.md`.
