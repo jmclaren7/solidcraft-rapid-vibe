@@ -193,15 +193,29 @@ fn corner_past_arc_end_extends_round_the_arc_circle() {
 #[test]
 fn degenerate_and_extreme_arc_virtual_corners_do_not_panic_or_emit_nonfinite() {
     let mut sk = Sketch::new();
-    let zero_r = sk.add_arc(Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, [None, None, None], None).unwrap();
+    let zero_r = sk.add_arc(Vec2::ZERO, Vec2::new(1., 0.), Vec2::new(0., 1.), [None, None, None], None).unwrap();
+    let CurveKind::Arc { c: zc, a: za, b: zb } = sk.curves[zero_r].kind else { panic!("arc") };
+    sk.points[zc].pos = Vec2::ZERO;
+    sk.points[za].pos = Vec2::ZERO;
+    sk.points[zb].pos = Vec2::ZERO;
+
     let valid_arc = sk.add_arc(Vec2::ZERO, Vec2::new(10., 0.), Vec2::new(0., 10.), [None, None, None], None).unwrap();
-    let huge_arc = sk.add_arc(Vec2::new(-1e308, 0.), Vec2::new(1e308, 0.), Vec2::new(1e308, 1.), [None, None, None], None).unwrap();
+    let huge_arc = sk.add_arc(Vec2::ZERO, Vec2::new(10., 0.), Vec2::new(0., 10.), [None, None, None], None).unwrap();
+    let CurveKind::Arc { c: hc, a: ha, b: hb } = sk.curves[huge_arc].kind else { panic!("arc") };
+    sk.points[hc].pos = Vec2::new(-1e308, 0.);
+    sk.points[ha].pos = Vec2::new(1e308, 0.);
+    sk.points[hb].pos = Vec2::new(1e308, 1.);
+
     let line = sk.add_line(Vec2::new(-10., 0.), Vec2::new(10., 0.), None, None, None).unwrap();
     let at_center = point(&mut sk, 0., 0.);
-    let p_huge = point(&mut sk, 1e308, -1.);
+    let p_off = point(&mut sk, 5., 0.);
+    let p_huge = point(&mut sk, 10., -1.);
+    sk.points[p_huge].pos = Vec2::new(1e308, -1.);
     for c in [zero_r, valid_arc, line] {
         on(&mut sk, at_center, c);
     }
+    on(&mut sk, p_off, zero_r);
+    on(&mut sk, p_off, line);
     on(&mut sk, p_huge, huge_arc);
     on(&mut sk, p_huge, line);
 
