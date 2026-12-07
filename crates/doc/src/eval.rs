@@ -32235,20 +32235,23 @@ mod blend_reference_hardening_tests {
         let n = 64usize;
         let pts: Vec<Vec3> = (0..n).map(|k| Vec3::new(1.0 + (k as f64) * 0.25, 0.0, 5.0)).collect();
         let edges: Vec<crate::Position> = pts.iter().copied().map(crate::Position).collect();
-        let mut chamfer = Feature {
-            id: block + 1,
-            name: "Chamfer1".into(),
-            kind: FeatureKind::Chamfer {
-                edges: edges.clone(),
-                distance: "1".into(),
-                distance2: None,
-                angle: None,
-                flip: false,
-                body: None,
-                tangent_chain: false,
-            },
-            ..Feature::default()
-        };
+        let mut chamfer_doc = Document::new("chamfer-tmp");
+        let chamfer_id = chamfer_doc
+            .add_feature(
+                FeatureKind::Chamfer {
+                    edges: edges.clone(),
+                    distance: "1".into(),
+                    distance2: None,
+                    angle: None,
+                    flip: false,
+                    body: None,
+                    tangent_chain: false,
+                },
+                Some("Chamfer1"),
+            )
+            .unwrap();
+        let mut chamfer = chamfer_doc.feature(chamfer_id).unwrap().clone();
+        chamfer.id = block + 1;
         chamfer.edge_names = vec![format!("F{block}:top|F999:side:missing"); n];
         chamfer.edge_refs = vec![EdgeRef { dir: Vec3::Z, min: Vec3::ZERO, max: Vec3::new(40.0, 30.0, 10.0) }; n];
         let idx: Vec<usize> = (0..n).collect();
@@ -32298,7 +32301,7 @@ mod blend_reference_hardening_tests {
             let y0 = 10.0 + (p as f64) * 18.0;
             doc.add_feature(
                 FeatureKind::Box {
-                    corner: [Expr::from("cut_x"), Expr::from(format!("{y0}")), Expr::from("5")],
+                    corner: [crate::Expr::from("cut_x"), crate::Expr::from(format!("{y0}")), crate::Expr::from("5")],
                     length: "20".into(),
                     width: "10".into(),
                     height: "12".into(),
@@ -32324,20 +32327,23 @@ mod blend_reference_hardening_tests {
         let st_before = model.state();
 
         let edges: Vec<crate::Position> = pts.iter().copied().map(crate::Position).collect();
-        let mut chamfer = Feature {
-            id: 999,
-            name: "ChamferAll".into(),
-            kind: FeatureKind::Chamfer {
-                edges: edges.clone(),
-                distance: "1".into(),
-                distance2: None,
-                angle: None,
-                flip: false,
-                body: None,
-                tangent_chain: false,
-            },
-            ..Feature::default()
-        };
+        let mut chamfer_doc = Document::new("chamfer-all-tmp");
+        let chamfer_id = chamfer_doc
+            .add_feature(
+                FeatureKind::Chamfer {
+                    edges: edges.clone(),
+                    distance: "1".into(),
+                    distance2: None,
+                    angle: None,
+                    flip: false,
+                    body: None,
+                    tangent_chain: false,
+                },
+                Some("ChamferAll"),
+            )
+            .unwrap();
+        let mut chamfer = chamfer_doc.feature(chamfer_id).unwrap().clone();
+        chamfer.id = 999;
         chamfer.edge_names = edge_names_for(&st_before, &None, &pts);
         chamfer.edge_refs = edge_refs(&st_before, &None, &pts);
         assert_eq!(chamfer.edge_names.len(), pts.len());
