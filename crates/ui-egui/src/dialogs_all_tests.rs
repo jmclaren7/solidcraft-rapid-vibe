@@ -1220,13 +1220,15 @@ fn circular_pattern_feature_picks_switch_object_type_from_bodies_to_features() {
         h.step(&json!({"click": {"handle": handle_of("ExtrudeA", ex_a)}})).unwrap();
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: ex_b }, Sel::Feature { id: ex_a }], "{mode}");
 
-        let d = h.app.dialog.as_mut().unwrap();
-        if let Kind::PatternCirc { count, angle } = &mut d.kind {
-            *count = "4".into();
-            *angle = "360 deg".into();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            if let Kind::PatternCirc { count, angle } = &mut d.kind {
+                *count = "4".into();
+                *angle = "360 deg".into();
+            }
+            d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
         }
-        d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
-        let commands = apply_commands(&h.app, d).unwrap();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["features"], json!(["ExtrudeB", "ExtrudeA"]), "{mode}");
         if mode == "bottom" {
             for (cmd, params) in commands {
