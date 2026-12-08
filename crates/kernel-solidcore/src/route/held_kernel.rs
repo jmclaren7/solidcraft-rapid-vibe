@@ -3,55 +3,22 @@
 //! read through the kernel interface alone, so a kernel built outside this tree makes bodies with
 //! no type the router names (`docs/design/kernel-layer.md` §12, "Decoupling stages").
 //!
-//! The router chooses and registers the kernel; the choice and the fallback counts live in the
-//! kernel interface ([`solidcraft_kernel_api::asked`]), because solidcore's operations ask the
-//! kernel from inside (a body another kernel holds, met mid-operation) and this crate cannot depend
-//! on the router. Each operation routed this way asks the kernel first; one the kernel does not
-//! take (`None`), or answers with an error or a panic (logged), runs on solidcore as it would with
-//! no kernel registered. Builds we ship register none.
+//! The router chooses and registers the kernel, and asks it first for each operation it routes;
+//! the choice and the fallback counts live in the kernel interface
+//! ([`solidcraft_kernel_api::asked`]), because solidcore's operations count from inside (a body
+//! another kernel holds, met mid-operation) and this crate cannot depend on the router. What is
+//! left here is that count ([`fell_back`]) and the kernel a report names ([`registered`]). Builds
+//! we ship register none.
 
 #[cfg(feature = "backend-loopback")]
 pub(crate) use solidcraft_kernel_api::asked::bypassed;
 #[cfg(test)]
 pub(crate) use solidcraft_kernel_api::asked::{fallbacks, with};
-use solidcraft_kernel_api::{BackendError, HeldKernel};
 
 /// The kernel registered for the whole program, whatever a thread set with `with`: its name and
 /// version, for what a report records ([`solidcraft_kernel_api::asked::registered`]).
 pub(crate) fn registered() -> Option<(solidcraft_kernel_api::BackendId, Option<String>)> {
     solidcraft_kernel_api::asked::registered().map(|k| (k.backend(), k.version()))
-}
-
-/// The name of the kernel asked first for operation `op` ([`solidcraft_kernel_api::asked::active_for`]).
-pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::BackendId> {
-    solidcraft_kernel_api::asked::active_for(op).map(|k| k.backend())
-}
-
-/// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
-/// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
-/// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
-/// fallback is counted ([`fell_back`]).
-pub(crate) fn run<T>(what: &str, ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, BackendError>>) -> Option<T> {
-    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
-    use solidcraft_kernel_api::asked::{Outcome, counted};
-    let name = kernel.backend().0;
-    match crate::guard(what, || ask(&*kernel).transpose().map_err(crate::KernelError::from)) {
-        Ok(Some(made)) => {
-            counted(what, name, Outcome::Made);
-            Some(made)
-        }
-        Ok(None) => {
-            counted(what, name, Outcome::Declined);
-            fell_back(&format!("{what}: {name} does not take it"));
-            None
-        }
-        Err(e) => {
-            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
-            counted(what, name, Outcome::Failed);
-            fell_back(&format!("{what}: {name} failed"));
-            None
-        }
-    }
 }
 
 /// Counts one fallback to solidcore, by what it was: an operation the active kernel did not
@@ -67,6 +34,35 @@ pub(crate) fn fell_back(what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel_api::{BackendId, HeldKernel};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Named(&'static str);
+
+    impl HeldKernel for Named {
+        fn backend(&self) -> BackendId {
+            BackendId(self.0)
+        }
+    }
+
+    /// solidcore's own entry checks ask the active kernel first. A kernel that says nothing
+    /// builds up to tangent (G1); a saved order it does not build goes to solidcore, counted as a
+    /// fallback, and one solidcore does not build either is refused, naming the kernel and the
+    /// order. (What a dialog offers is the router's query, `solidcraft_kernel::continuity`.)
+    #[test]
+    fn solidcores_entry_checks_ask_the_active_kernel_first() {
+        use crate::continuity_order::built_by;
+        use crate::{Construction, Continuity};
+        with(Arc::new(Named("probe")), || {
+            assert!(built_by(Continuity::G1, Construction::Bridge).is_ok());
+            assert!(built_by(Continuity::G3, Construction::Bridge).is_ok(), "solidcore builds it");
+            assert!(built_by(Continuity::G3, Construction::LoftEnds).is_ok(), "solidcore builds a loft's G3 ends");
+            assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());
+            let refused = built_by(Continuity::G4, Construction::Bridge).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("probe") && refused.contains("g4") && refused.contains("not supported yet"), "{refused}");
+        });
+    }
 
     /// A report names the route: "all solidcore" when nothing else makes bodies, with
     /// solidcore's version, and a registered kernel by name and version (or "unknown").
