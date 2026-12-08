@@ -168,6 +168,7 @@ fn a_mirror_meets_placed_component_bodies_and_planes_in_world_coordinates() {
     let occ = vec![created["occurrence"].as_u64().expect("occurrence")];
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Part"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 0, 0], "body_name": "Span"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Comp:1", "grounded": false}));
     run(&mut s, "occurrence.move", json!({"occurrence": "Comp:1", "translate": [100, 0, 0]}));
 
     let before = s.doc.to_json();
@@ -8383,6 +8384,7 @@ fn disjoint_combined_mirror_in_placed_component_keeps_copy_in_component() {
     let created = run(&mut s, "component.create", json!({"name": "Comp", "activate": true}));
     let comp_id = created["component"].as_u64().expect("component");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Part"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Comp:1", "grounded": false}));
     run(&mut s, "occurrence.move", json!({"occurrence": "Comp:1", "translate": [100, 0, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
 
@@ -8390,23 +8392,23 @@ fn disjoint_combined_mirror_in_placed_component_keeps_copy_in_component() {
     // join_bodies produces two disjoint lumps; k > 0 must stay transferred in `Comp`.
     run(&mut s, "solid.mirror", json!({"bodies": ["Part"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
     let st = s.model.state();
-    let copy_mb = st.body("Part (1)").expect("disjoint combined mirror copy");
+    let copy_mb = st.body("Part (2)").expect("disjoint combined mirror copy");
     assert_eq!(s.doc.model_body_component(copy_mb), comp_id, "disjoint copy stays owned by Comp");
     assert!(copy_mb.transferred, "disjoint copy in root feature carries transferred ownership");
 
     let world = s.world_state().expect("world state");
     let part_bb = world.body("Part").expect("world Part").body.exact_bounds().expect("bounds");
-    let copy_bb = world.body("Part (1)").expect("world Part (1)").body.exact_bounds().expect("bounds");
+    let copy_bb = world.body("Part (2)").expect("world Part (2)").body.exact_bounds().expect("bounds");
     assert!((part_bb.min.x - 120.0).abs() < 1e-6 && (part_bb.max.x - 130.0).abs() < 1e-6, "{part_bb:?}");
     assert!((copy_bb.min.x + 130.0).abs() < 1e-6 && (copy_bb.max.x + 120.0).abs() < 1e-6, "{copy_bb:?}");
 
     // Mirroring that already-transferred body with combine=true so it meets itself (k == 0)
     // preserves its transferred component ownership and joined world extent [-130, -110].
-    run(&mut s, "solid.mirror", json!({"bodies": ["Part (1)"], "plane": {"origin": [-120, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Part (2)"], "plane": {"origin": [-120, 0, 0], "normal": [1, 0, 0]}, "combine": true}));
     let st = s.model.state();
-    let joined_mb = st.body("Part (1)").expect("joined transferred body");
+    let joined_mb = st.body("Part (2)").expect("joined transferred body");
     assert_eq!(s.doc.model_body_component(joined_mb), comp_id, "k == 0 keeps transferred Comp ownership");
     assert!(joined_mb.transferred, "k == 0 preserves transferred flag");
-    let joined_bb = s.world_state().expect("world state").body("Part (1)").expect("world joined").body.exact_bounds().expect("bounds");
+    let joined_bb = s.world_state().expect("world state").body("Part (2)").expect("world joined").body.exact_bounds().expect("bounds");
     assert!((joined_bb.min.x + 130.0).abs() < 1e-6 && (joined_bb.max.x + 110.0).abs() < 1e-6, "{joined_bb:?}");
 }
