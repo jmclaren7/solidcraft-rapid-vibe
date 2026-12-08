@@ -245,11 +245,11 @@ fn infinite_lines_do_not_require_a_length_dimension() {
         sk.curves[l].infinite = true;
         sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
-        let dup = sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+        let dup = sk.add_constraint(ConstraintKind::LineAngle { l, value: std::f64::consts::FRAC_PI_2 }, None).unwrap();
         let rep = solve_with(&mut sk, &Hold::default(), None, Analysis::Full, None);
         assert!(rep.ok(), "{rep:?}");
         assert_eq!(rep.dof, 0, "{rep:?}");
-        assert!(rep.redundant.contains(&dup), "duplicate constraint must be flagged redundant: {rep:?}");
+        assert!(rep.redundant.contains(&dup), "implied angle constraint must be flagged redundant: {rep:?}");
     }
 
     // Short (6.36e-8 mm) infinite line keeps exact Jacobian derivatives.
