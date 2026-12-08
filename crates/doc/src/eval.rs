@@ -27939,6 +27939,7 @@ fn eval_feature_kind(
                 component: Option<u64>,
                 copy: Mat,
                 own: Mat,
+                to_copy_frame: Option<Mat>,
             }
             enum MirrorOut {
                 Copy(Box<Traced>),
@@ -27955,18 +27956,21 @@ fn eval_feature_kind(
                     let Some(mb) = st.bodies.get(i).cloned() else { return Ok(None) };
                     // A body picked where a placement shows it is mirrored there: the copy goes beside
                     // it into the component that placement shows, a joined body stays in its own frame.
-                    let (component, copy, own) = match mirrored_placement(doc, f.component, &mb, path)? {
+                    let (component, copy, own, to_copy_frame) = match mirrored_placement(doc, f.component, &mb, path)? {
                         Some((component, frame, source)) => {
                             let singular = || DocError::Invalid(format!("the placement `{n}` was mirrored at is singular"));
                             let inverse = |m: &Mat| crate::mat_inverse(m).ok_or_else(singular);
                             // The plane and both frames are in this feature's component: the body
                             // mirrored there, so where the component itself is placed does not count.
                             let mirrored = crate::mat_mul(&m, &source);
-                            (Some(component), crate::mat_mul(&inverse(&frame)?, &mirrored), crate::mat_mul(&inverse(&source)?, &mirrored))
+                            let copy_frame = inverse(&frame)?;
+                            let same_frame = frame.iter().flatten().zip(source.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9);
+                            let to_copy_frame = (!same_frame).then(|| crate::mat_mul(&copy_frame, &source));
+                            (Some(component), crate::mat_mul(&copy_frame, &mirrored), crate::mat_mul(&inverse(&source)?, &mirrored), to_copy_frame)
                         }
-                        None => (None, m, m),
+                        None => (None, m, m, None),
                     };
-                    Ok(Some(MirrorPrep { index: i, mb, component, copy, own }))
+                    Ok(Some(MirrorPrep { index: i, mb, component, copy, own, to_copy_frame }))
                 })();
                 match item {
                     Ok(Some(p)) => {
@@ -27999,6 +28003,41 @@ fn eval_feature_kind(
                     Ok(MirrorOut::Copy(Box::new(mirrored)))
                 }
             };
+            let store_combined = |st: &mut ModelState,
+                                  output: &mut usize,
+                                  index: usize,
+                                  mb: &ModelBody,
+                                  to_copy_frame: Option<&Mat>,
+                                  component: Option<u64>,
+                                  parts: Vec<(Body, Option<crate::lineage::Lineage>)>|
+             -> Result<Vec<String>> {
+                let mut outputs = vec![mb.name.clone()];
+                for (k, (piece, lineage)) in parts.into_iter().enumerate() {
+                    if k == 0 {
+                        if let Some(slot) = st.bodies.get_mut(index) {
+                            *slot = mb.remade(Traced { body: piece, lineage, recipe: None });
+                        }
+                    } else {
+                        let name = copy_body_name(st, f, *output, &mb.name);
+                        outputs.push(name.clone());
+                        let mut body = match to_copy_frame {
+                            Some(to_copy) => {
+                                let step = Traced { body: piece, lineage, recipe: None };
+                                let moved = kernel::transform_matrix(&step.body, *to_copy)?;
+                                ModelBody::traced_new(name, Traced::step(moved, &[&step]), f.id)
+                            }
+                            None => ModelBody::new(name, piece, f.id).with_lineage(lineage),
+                        };
+                        if let Some(c) = component.filter(|c| *c != f.component) {
+                            body.component = c;
+                            body.transferred = true;
+                        }
+                        st.bodies.push(body);
+                        *output += 1;
+                    }
+                }
+                Ok(outputs)
+            };
             if !*combine || unique_targets {
                 let results: Vec<Result<MirrorOut>> = if prepped.len() > 1 {
                     kernel::map_on_threads(&prepped, 16, run_one)
@@ -28013,19 +28052,7 @@ fn eval_feature_kind(
                         MirrorOut::Combined(parts) => {
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
-                            let mut outputs = vec![p.mb.name.clone()];
-                            for (k, (piece, lineage)) in parts.into_iter().enumerate() {
-                                if k == 0 {
-                                    if let Some(slot) = st.bodies.get_mut(p.index) {
-                                        *slot = ModelBody::new(p.mb.name.clone(), piece, p.mb.feature).with_lineage(lineage);
-                                    }
-                                } else {
-                                    let name = copy_body_name(st, f, output, &p.mb.name);
-                                    outputs.push(name.clone());
-                                    st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
-                                    output += 1;
-                                }
-                            }
+                            let outputs = store_combined(st, &mut output, p.index, &p.mb, p.to_copy_frame.as_ref(), p.component, parts)?;
                             joined_threads(st, std::slice::from_ref(&p.mb.name), &outputs)?;
                         }
                         MirrorOut::Copy(mirrored) => {
@@ -28060,19 +28087,15 @@ fn eval_feature_kind(
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
                     let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
-                    let mut outputs = vec![mb.name.clone()];
-                    for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
-                        if k == 0 {
-                            if let Some(slot) = st.bodies.get_mut(p.index) {
-                                *slot = ModelBody::new(mb.name.clone(), piece, mb.feature).with_lineage(lineage);
-                            }
-                        } else {
-                            let name = copy_body_name(st, f, output, &mb.name);
-                            outputs.push(name.clone());
-                            st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
-                            output += 1;
-                        }
-                    }
+                    let outputs = store_combined(
+                        st,
+                        &mut output,
+                        p.index,
+                        &mb,
+                        p.to_copy_frame.as_ref(),
+                        p.component,
+                        pieces.into_iter().zip(lineages).collect(),
+                    )?;
                     joined_threads(st, std::slice::from_ref(&mb.name), &outputs)?;
                     // Only after the union names each record's output body can a reflected copy be matched to the record it lands on.
                     dedup_threads(st);

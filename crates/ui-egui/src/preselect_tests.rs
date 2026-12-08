@@ -234,6 +234,98 @@ fn a_body_mirror_reopens_with_its_bodies_and_operation() {
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: body }]);
 }
 
+/// #28326: inside a moved and turned component, picking the world origin plane (e.g. "YZ") in
+/// Mirror uses the design's world plane (so preview operation, execution, and Edit Feature all agree),
+/// while picking the active component's own origin datum mirrors across the component's local plane.
+#[test]
+fn mirror_in_placed_component_uses_shown_world_and_component_origin_planes() {
+    let mut app = app_with(json!([
+        {"command": "component.create", "params": {"name": "Part", "activate": true}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "Leg"}},
+        {"command": "occurrence.move", "params": {"occurrence": "Part:1", "translate": [200, 30, 40], "axis": [0, 1, 0], "angle": "90 deg"}}
+    ]));
+    let leg = crate::open_meshing::session_world(&app.session).bodies[0].name.clone();
+    let mut d = start(&mut app, vec![Sel::Body { name: leg.clone() }], "solid.mirror");
+    d.active = 1;
+    d.pick(&app.session, Sel::Plane { name: "YZ".into() });
+    crate::preview::decide_mirror_operation(&mut app, &mut d);
+    assert_eq!(d.extra.get("combine"), Some(&json!(false)), "Leg sits far from world YZ, so operation must stay New Body");
+    let (cmd, params) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&cmd, &params).unwrap();
+
+    let mirror_id = app.session.doc.features.last().unwrap().id;
+    let world = app.session.world_state().unwrap();
+    let src_bb = world.body("Leg").unwrap().body.exact_bounds().unwrap();
+    let copy_bb = world.body("Leg (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((copy_bb.min.x + src_bb.max.x).abs() < 1e-6 && (copy_bb.max.x + src_bb.min.x).abs() < 1e-6, "copy={copy_bb:?} src={src_bb:?}");
+    assert!((copy_bb.min.y - src_bb.min.y).abs() < 1e-6 && (copy_bb.min.z - src_bb.min.z).abs() < 1e-6, "copy={copy_bb:?} src={src_bb:?}");
+
+    // Move the component again and reopen Edit Feature: the fixed world plane stays preserved
+    // in world coordinates and continues to mirror across x = 0 after redefine.
+    app.session.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [10, 0, 0]})).unwrap();
+    let reopened = crate::dialogs::for_feature(&app, mirror_id, None).unwrap();
+    assert!(reopened.inputs[1].items.is_empty(), "fixed world plane keeps item slot empty: {:?}", reopened.inputs[1].items);
+    assert!(reopened.extra.get("plane").is_some(), "fixed world plane keeps saved plane in extra");
+    let (edit, edit_params) = apply_commands(&app, &reopened).unwrap().remove(0);
+    assert_eq!(edit, "timeline.redefine");
+    app.session.execute(&edit, &edit_params).unwrap();
+    let world = app.session.world_state().unwrap();
+    let src_bb = world.body("Leg").unwrap().body.exact_bounds().unwrap();
+    let copy_bb = world.body("Leg (1)").unwrap().body.exact_bounds().unwrap();
+    assert!(
+        (copy_bb.min.x + src_bb.max.x).abs() < 1e-6 && (copy_bb.max.x + src_bb.min.x).abs() < 1e-6,
+        "after redefine: copy={copy_bb:?} src={src_bb:?}"
+    );
+
+    // Picking the active component's own origin datum mirrors across the component's local YZ,
+    // decides Join vs New Body accurately, reopens with the datum, and lets the user switch to world YZ.
+    let mut app = app_with(json!([
+        {"command": "component.create", "params": {"name": "Part", "activate": true}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [15, 0, 0], "body_name": "Wing"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [-5, 0, 0], "body_name": "Hub"}},
+        {"command": "occurrence.move", "params": {"occurrence": "Part:1", "translate": [200, 0, 0]}}
+    ]));
+    let occ = app.session.doc.first_path(app.session.active_component);
+    let datum_yz = solidcraft_engine::origins::key(&occ, "YZ");
+
+    let mut d_hub = start(&mut app, vec![Sel::Body { name: "Hub".into() }], "solid.mirror");
+    d_hub.active = 1;
+    d_hub.pick(&app.session, Sel::Plane { name: datum_yz.clone() });
+    crate::preview::decide_mirror_operation(&mut app, &mut d_hub);
+    assert_eq!(d_hub.extra.get("combine"), Some(&json!(true)), "Hub spans Part's local YZ, so Join is chosen");
+
+    let mut d = start(&mut app, vec![Sel::Body { name: "Wing".into() }], "solid.mirror");
+    d.active = 1;
+    d.pick(&app.session, Sel::Plane { name: datum_yz.clone() });
+    crate::preview::decide_mirror_operation(&mut app, &mut d);
+    assert_eq!(d.extra.get("combine"), Some(&json!(false)), "Wing is clear of Part's local YZ");
+    let (cmd, params) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&cmd, &params).unwrap();
+
+    let mirror_id = app.session.doc.features.last().unwrap().id;
+    let world = app.session.world_state().unwrap();
+    let copy_bb = world.body("Wing (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((copy_bb.min.x - 175.0).abs() < 1e-6 && (copy_bb.max.x - 185.0).abs() < 1e-6, "mirrored about Part's YZ at x=200: {copy_bb:?}");
+
+    let mut reopened = crate::dialogs::for_feature(&app, mirror_id, None).unwrap();
+    assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: datum_yz }]);
+    assert_eq!(reopened.extra.get("plane"), Some(&json!("YZ")));
+    let (edit, edit_params) = apply_commands(&app, &reopened).unwrap().remove(0);
+    app.session.execute(&edit, &edit_params).unwrap();
+    app.session.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [10, 0, 0]})).unwrap();
+    let moved_bb = app.session.world_state().unwrap().body("Wing (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((moved_bb.min.x - 185.0).abs() < 1e-6 && (moved_bb.max.x - 195.0).abs() < 1e-6, "local YZ mirror follows component move: {moved_bb:?}");
+
+    // Switching the mirror plane pick to world YZ clears the saved local name and mirrors across x = 0.
+    reopened.active = 1;
+    reopened.pick(&app.session, Sel::Plane { name: "YZ".into() });
+    assert!(reopened.extra.get("plane").is_none());
+    let (edit, edit_params) = apply_commands(&app, &reopened).unwrap().remove(0);
+    app.session.execute(&edit, &edit_params).unwrap();
+    let world_bb = app.session.world_state().unwrap().body("Wing (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((world_bb.min.x + 235.0).abs() < 1e-6 && (world_bb.max.x + 225.0).abs() < 1e-6, "redefined across world x=0: {world_bb:?}");
+}
+
 /// #3567: an Offset Plane built on a face reopened with its Plane input empty when the face's
 /// plane origin lay off the face (here the world origin's foot, beside the box), so OK asked to
 /// pick a plane first. It reopens with the face, and OK keeps the plane on it.

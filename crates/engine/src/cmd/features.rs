@@ -5311,10 +5311,39 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
+        let explicit_placements = body_placements(p, cmd)?;
+        if !explicit_placements.is_empty() && explicit_placements.len() != sources.len() {
+            return Err(bad(cmd, "`placements` must have one occurrence path per entry in `bodies`"));
+        }
+        let picked_face = p.get("plane").is_some_and(|v| v.get("face").is_some());
         let plane = mirror_plane(self, p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
         let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
+        let world_plane = |frame: &solidcraft_doc::Mat| -> Result<cad_values::Plane> {
+            if solidcraft_doc::is_identity(frame) {
+                Ok(pl)
+            } else {
+                solidcraft_doc::map_plane(frame, &pl).ok_or_else(|| bad(cmd, "invalid mirror plane"))
+            }
+        };
+        let pl = match &plane {
+            _ if picked_face => world_plane(&self.active_component_frame())?,
+            solidcraft_doc::PlaneRef::Origin { .. } => world_plane(&self.active_component_frame())?,
+            solidcraft_doc::PlaneRef::Datum { datum } => match solidcraft_doc::construct::resolve_datum(&self.placed_document(), datum)? {
+                solidcraft_doc::construct::ConstructGeom::Plane(p) => p,
+                _ => return Err(bad(cmd, "the datum is not a plane (pick the XY, XZ or YZ of a component)")),
+            },
+            solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
+                let frame = match self.doc.feature(feature.0) {
+                    Some(f) if f.component == self.active_component => self.active_component_frame(),
+                    Some(f) => self.placed_document().component_transform(f.component),
+                    None => self.active_component_frame(),
+                };
+                world_plane(&frame)?
+            }
+            _ => pl,
+        };
         let Some(n) = pl.normal().normalized() else { return Ok(None) };
         let level = pl.origin.dot(n);
         // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
@@ -5324,13 +5353,42 @@ impl Session {
         let Some(u) = side.cross(n).normalized() else { return Ok(None) };
         let v = n.cross(u);
         let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        for name in &sources {
-            let Some(b) = state.body(name) else { return Ok(None) };
+        let placed_frames = if !self.doc.occurrences.is_empty() || !self.doc.body_offsets.is_empty() || !self.pending_moves.is_empty() {
+            Some(self.placed_document().body_frames_with_source(&state))
+        } else {
+            None
+        };
+        let occ_names = placed_frames.as_ref().map(|_| occurrence_names(&self.doc));
+        for (idx, name) in sources.iter().enumerate() {
+            let (comp, own, world_frame) = match (&placed_frames, &occ_names, explicit_placements.get(idx)) {
+                (Some(frames), Some(occ), Some(path)) => {
+                    let matched = frames.iter().find(|(world, own, _, matched_path, _)| {
+                        matched_path == path
+                            && (world == name || own == name || qualified_body_name(occ, own, matched_path).as_deref() == Some(name.as_str()))
+                    });
+                    match matched {
+                        Some((_, own, comp, _, frame)) => (Some(*comp), own.as_str(), *frame),
+                        None => return Ok(None),
+                    }
+                }
+                (Some(frames), Some(occ), None) => match find_placed_frame(occ, frames, name, cmd)? {
+                    Some(((_, own, comp, _, frame), _)) => (Some(*comp), own.as_str(), *frame),
+                    None => (None, name.as_str(), solidcraft_doc::IDENTITY),
+                },
+                _ => (None, name.as_str(), solidcraft_doc::IDENTITY),
+            };
+            let b = match comp {
+                Some(c) => {
+                    state.bodies.iter().find(|b| self.doc.model_body_component(b) == c && b.definition_name() == own).or_else(|| state.body(own))
+                }
+                None => state.body(own),
+            };
+            let Some(b) = b else { return Ok(None) };
             if b.body.is_mesh() {
                 return Ok(None);
             }
-            let (low, high) = match axis {
-                Some((i, sign)) => {
+            let (low, high) = match (axis, solidcraft_doc::is_identity(&world_frame)) {
+                (Some((i, sign)), true) => {
                     let bb = b.body.exact_bounds()?;
                     let (lo, hi) = match i {
                         0 => (bb.min.x, bb.max.x),
@@ -5339,8 +5397,22 @@ impl Session {
                     };
                     if sign > 0.0 { (lo, hi) } else { (-hi, -lo) }
                 }
-                None => {
+                (Some((i, sign)), false) => {
+                    let bb = solidcraft_kernel::transform_matrix(&b.body, world_frame)?.exact_bounds()?;
+                    let (lo, hi) = match i {
+                        0 => (bb.min.x, bb.max.x),
+                        1 => (bb.min.y, bb.max.y),
+                        _ => (bb.min.z, bb.max.z),
+                    };
+                    if sign > 0.0 { (lo, hi) } else { (-hi, -lo) }
+                }
+                (None, true) => {
                     let bb = solidcraft_kernel::transform_matrix(&b.body, onto)?.exact_bounds()?;
+                    (bb.min.z, bb.max.z)
+                }
+                (None, false) => {
+                    let onto_world = solidcraft_doc::mat_mul(&onto, &world_frame);
+                    let bb = solidcraft_kernel::transform_matrix(&b.body, onto_world)?.exact_bounds()?;
                     (bb.min.z, bb.max.z)
                 }
             };
