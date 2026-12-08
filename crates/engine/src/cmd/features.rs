@@ -1248,62 +1248,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // sketch's profiles (a face sketch's projected outline rebuilt), never the curves.
     stable_profiles(s, &mut kind, exact_regions(p))?;
     // Blends remember where their edges sat, to find them again after upstream edits.
-    let (refs, names) = match &kind {
-        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
-            if !edges.is_empty() =>
-        {
-            let st = s.model.state();
-            (
-                solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges)),
-                solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
-            )
-        }
-        // Sheet metal edges are named by the sheet model.
-        FeatureKind::SheetFlange { edges, body, .. } => {
-            let points: Vec<_> = edges.iter().map(|e| e.point).collect();
-            (
-                Vec::new(),
-                solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
-            )
-        }
-        FeatureKind::SheetHem { edges, body, .. } => (
-            Vec::new(),
-            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
-        ),
-        // A hole's reference edges (#37) are edges of the body it is drilled into.
-        FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
-            let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-            (Vec::new(), solidcraft_doc::hole_reference::reference_edge_names(&s.model.state(), position.0, &edges))
-        }
-        // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
-        FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
-            (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state(), base, references))
-        }
-        // A conversion's bend edges are edges of the body it converts.
-        FeatureKind::SheetConvert { body, bends, .. }
-        | FeatureKind::SheetSurfaceConvert { body, bends, .. }
-        | FeatureKind::SheetRecognize { body, bends, .. }
-            if !bends.is_empty() =>
-        {
-            (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
-        }
-        _ => (Vec::new(), Vec::new()),
-    };
+    let (refs, names) = edge_refs_and_names(&s.doc, &s.model.state(), &kind, s.active_component);
     let face_names = {
         let pts = kind.face_points();
         if let FeatureKind::Emboss { face: Some(face), .. } = &kind {
-            let state = s.model.state();
-            let body = state.body(&face.body).ok_or_else(|| EngineError::Other("selected cylinder body no longer exists".into()))?;
-            let frame = face.body_frame(&s.doc, body).map_err(|e| EngineError::Other(e.to_string()))?;
-            let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| EngineError::Other("invalid cylinder placement".into()))?;
-            let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, &s.active_component_frame()), face.at.0);
-            let mut scoped = solidcraft_doc::ModelState::default();
-            scoped.bodies.push(body.clone());
-            let names = solidcraft_doc::naming::face_names_at(&scoped, &[at]);
-            if names.len() != 1 || names.first().is_none_or(|name| name.is_empty()) {
-                return Err(EngineError::Other("selected cylinder face has no persistent identity".into()));
-            }
-            names
+            emboss_face_names(&s.doc, &s.model.state(), face, &s.active_component_frame())?
         } else if let FeatureKind::TransformFace { body, face, .. } = &kind {
             // Never recapture a named pick from a point or borrow an unnamed face's identity
             // from a coincident neighbour. Store the name on the input body alone.
@@ -1935,23 +1884,97 @@ fn body_reachable(s: &Session, body_name: &str, path: &[u64]) -> Result<()> {
     Ok(())
 }
 
+/// Persistent edge references and names for features whose picks name edges of existing bodies.
+pub(super) fn edge_refs_and_names(
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    kind: &FeatureKind,
+    component: u64,
+) -> (Vec<solidcraft_doc::EdgeRef>, Vec<String>) {
+    match kind {
+        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. }
+            if !edges.is_empty() =>
+        {
+            (
+                solidcraft_doc::edge_refs(st, body, &solidcraft_doc::plain(edges)),
+                solidcraft_doc::edge_names_for(st, body, &solidcraft_doc::plain(edges)),
+            )
+        }
+        // Sheet metal edges are named by the sheet model.
+        FeatureKind::SheetFlange { edges, body, .. } if !edges.is_empty() => {
+            let points: Vec<_> = edges.iter().map(|e| e.point).collect();
+            (Vec::new(), solidcraft_doc::sheet::sheet_edge_names_for(doc, st, body, component, &solidcraft_doc::plain(&points)))
+        }
+        FeatureKind::SheetHem { edges, body, .. } if !edges.is_empty() => {
+            (Vec::new(), solidcraft_doc::sheet::sheet_edge_names_for(doc, st, body, component, &solidcraft_doc::plain(edges)))
+        }
+        // A hole's reference edges (#37) are edges of the body it is drilled into.
+        FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
+            let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
+            (Vec::new(), solidcraft_doc::hole_reference::reference_edge_names(st, position.0, &edges))
+        }
+        // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
+        FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
+            (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(st, base, references))
+        }
+        // A conversion's bend edges are edges of the body it converts.
+        FeatureKind::SheetConvert { body, bends, .. }
+        | FeatureKind::SheetSurfaceConvert { body, bends, .. }
+        | FeatureKind::SheetRecognize { body, bends, .. }
+            if !bends.is_empty() =>
+        {
+            (Vec::new(), solidcraft_doc::sheet::bend_edge_names(st, body, &solidcraft_doc::plain(bends)))
+        }
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+/// Persistent face name for a cylindrical Emboss face pick in `author_frame`.
+pub(super) fn emboss_face_names(
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    face: &solidcraft_doc::EmbossFace,
+    author_frame: &solidcraft_doc::Mat,
+) -> Result<Vec<String>> {
+    let body = st.body(&face.body).ok_or_else(|| EngineError::Other("selected cylinder body no longer exists".into()))?;
+    let frame = face.body_frame(doc, body).map_err(|e| EngineError::Other(e.to_string()))?;
+    let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| EngineError::Other("invalid cylinder placement".into()))?;
+    let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, author_frame), face.at.0);
+    let mut scoped = solidcraft_doc::ModelState::default();
+    scoped.bodies.push(body.clone());
+    let names = solidcraft_doc::naming::face_names_at(&scoped, &[at]);
+    if names.len() != 1 || names.first().is_none_or(|name| name.is_empty()) {
+        return Err(EngineError::Other("selected cylinder face has no persistent identity".into()));
+    }
+    Ok(names)
+}
+
 /// A hole's face points, named on the bodies it drills where one of theirs holds the point
 /// (#7520): a face of another body in the same plane, a hidden one the hole leaves alone, would
 /// otherwise take the name of the face that was picked. Over every body, as before, elsewhere.
-fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<String>> {
+pub(super) fn hole_face_names_for(
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    kind: &FeatureKind,
+    component: u64,
+    drilled: &[String],
+) -> Result<Vec<String>> {
     if matches!(kind, FeatureKind::Hole { from_position: true, .. } | FeatureKind::Hole { position_in_component: true, .. }) {
         return Ok(Vec::new());
     }
-    let st = s.model.state();
-    let all = solidcraft_doc::face_point_names(&s.doc, &st, kind, s.active_component)?;
-    let drilled = string_list_or_default(p, "participants");
+    let all = solidcraft_doc::face_point_names(doc, st, kind, component)?;
     if drilled.is_empty() || drilled.iter().any(|b| b == "*") {
         return Ok(all);
     }
     let mut scoped = solidcraft_doc::ModelState::default();
     scoped.bodies = st.bodies.iter().filter(|b| drilled.contains(&b.name)).cloned().collect();
-    let own = solidcraft_doc::face_point_names(&s.doc, &scoped, kind, s.active_component)?;
+    let own = solidcraft_doc::face_point_names(doc, &scoped, kind, component)?;
     Ok(own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect())
+}
+
+fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<String>> {
+    let drilled = string_list_or_default(p, "participants");
+    hole_face_names_for(&s.doc, &s.model.state(), kind, s.active_component, &drilled)
 }
 
 /// The body whose face `sketch` is attached to (on the face itself, not offset from it), when

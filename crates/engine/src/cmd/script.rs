@@ -55,7 +55,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // cage in a field of its own named `definition`, beside its other fields, as the design file and
     // the exported script have it (#24962). Unwrapping that field loses the cage, so a feature that
     // is refused unwrapped is read again as written, and kept when its kind holds the `definition`.
-    let feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
+    let mut feature = match recorded_feature(cmd, &step_feature(raw, true, &s.doc)) {
         Ok(f) => f,
         Err(e) => match recorded_feature(cmd, &step_feature(raw, false, &s.doc)) {
             Ok(f) if raw.contains_key("definition") && serde_json::to_value(&f).is_ok_and(|v| v.get("definition").is_some()) => f,
@@ -63,6 +63,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let params = step_params(cmd, p.get("params"))?;
+    capture_missing_names(s, &mut feature);
     let id = s.doc_mut().insert_feature(feature, params)?;
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -75,6 +76,44 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Resolve persistent edge and face names when a `timeline.add` feature omits them (for example
+/// a hand-written step or a `timeline.inspect` definition, which leaves out non-editable fields).
+/// Features from `timeline.export_script` keep their stored names; resolution failures leave
+/// them empty so evaluation records the error instead of refusing `timeline.add`.
+fn capture_missing_names(s: &Session, feature: &mut Feature) {
+    let needs_edges = feature.edge_names.is_empty();
+    let needs_faces = feature.face_names.is_empty();
+    if !needs_edges && !needs_faces {
+        return;
+    }
+    let st = s.model.state();
+    if needs_edges {
+        let (refs, names) = super::features::edge_refs_and_names(&s.doc, &st, &feature.kind, feature.component);
+        if feature.edge_refs.is_empty() && !refs.is_empty() {
+            feature.edge_refs = refs;
+        }
+        if names.iter().any(|n| !n.is_empty()) {
+            feature.edge_names = names;
+        }
+    }
+    if needs_faces {
+        let names = match &feature.kind {
+            FeatureKind::Emboss { face: Some(face), .. } => solidcraft_doc::EmbossFace::component_frame(&s.doc, feature.component, &face.author_path)
+                .ok()
+                .and_then(|author_frame| super::features::emboss_face_names(&s.doc, &st, face, &author_frame).ok()),
+            FeatureKind::Hole { .. } => {
+                super::features::hole_face_names_for(&s.doc, &st, &feature.kind, feature.component, &feature.participants).ok()
+            }
+            kind if !kind.face_points().is_empty() => solidcraft_doc::face_point_names(&s.doc, &st, kind, feature.component).ok(),
+            _ => None,
+        };
+        if let Some(names) = names.filter(|names| names.iter().any(|n| !n.is_empty())) {
+            feature.face_names = names;
+            feature.plain_face_names = false;
+        }
+    }
 }
 
 /// A `timeline.add` step's feature, with what `timeline.inspect` reports beside it dropped, its type
