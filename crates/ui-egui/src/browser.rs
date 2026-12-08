@@ -3488,9 +3488,11 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
 fn pick_from_browser(app: &mut SolveApp, x: Sel) {
-    // The chat's picker takes a body into Bodies whichever list is active (#11318).
+    // The chat's picker takes a body into Bodies whichever list is active (#11318), and a pattern
+    // or Mirror waiting on its Objects input switches from Features to Bodies (#28549).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);
+        d.switch_pattern_to_bodies(&app.session);
     }
     if let Sel::Body { name } = &x
         && dialog_takes_body(app)

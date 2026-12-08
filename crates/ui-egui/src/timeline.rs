@@ -1168,6 +1168,13 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
         }
         return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
+    // A pattern or Mirror waiting on its Objects input switches from Bodies or Components to
+    // Features when a modeling feature is clicked in the Browser or History (#28549).
+    if app.session.doc.feature(id).is_some_and(|f| !matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }) && !f.kind.is_construction())
+        && let Some(d) = app.dialog.as_mut()
+    {
+        d.switch_pattern_to_features(&app.session);
+    }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
     };

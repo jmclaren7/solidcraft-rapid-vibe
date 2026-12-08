@@ -1153,6 +1153,181 @@ fn a_dialog_takes_features_from_the_browser_history_rows() {
     assert!(h.app.session.selection.is_empty(), "a dialog pick does not replace the ordinary selection");
 }
 
+/// #28549: clicking Extrude features in the Browser Features folder or any timeline layout while
+/// Circular Pattern is open at its default Object Type (Bodies) switches it to Features and takes
+/// those features instead of selecting them outside the dialog.
+#[test]
+fn circular_pattern_feature_picks_switch_object_type_from_bodies_to_features() {
+    for mode in ["bottom", "left", "under_browser", "browser_features", "timeline_2d"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        match mode {
+            "browser_features" => {
+                h.app.ui.show_browser = true;
+                h.app.tree.expanded.insert("c0/features".into());
+            }
+            "timeline_2d" => {
+                h.app.preferences.timeline_2d = true;
+            }
+            dock => {
+                h.app.run("view.history_layout", json!({"dock": dock})).unwrap();
+            }
+        }
+        h.app.run("solid.box", json!({"corner": [-40, -40, 0], "length": 80, "width": 80, "height": 10, "body_name": "Base"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "SkA"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [20, -4], "p1": [28, 4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let ex_a = h.app.run("solid.extrude", json!({"sketch": "SkA", "distance": 15, "operation": "join", "name": "ExtrudeA"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "SkB"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [16, 16]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let ex_b = h.app.run("solid.extrude", json!({"sketch": "SkB", "distance": 15, "operation": "join", "name": "ExtrudeB"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.start("solid.pattern.circular");
+        h.frames(4);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, BODIES, "{mode}: opens in Bodies");
+
+        let handle_of = |name: &str, id: u64| match mode {
+            "browser_features" => format!("row:browser-feature:c0:{id}"),
+            "timeline_2d" => format!("timeline_2d:{name}"),
+            _ => format!("timeline:{name}"),
+        };
+        h.step(&json!({"click": {"handle": handle_of("ExtrudeA", ex_a)}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{mode}: switched to Features");
+        assert_eq!(d.inputs[0].label, "Features", "{mode}");
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: ex_a }], "{mode}");
+        assert!(h.app.session.selection.is_empty(), "{mode}: selection stays empty");
+
+        h.step(&json!({"click": {"handle": handle_of("ExtrudeB", ex_b)}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: ex_a }, Sel::Feature { id: ex_b }], "{mode}");
+        assert_eq!(d.active, 0, "{mode}: Features stays active");
+        assert!(h.app.session.selection.is_empty(), "{mode}");
+
+        // Wait out double-click time before Ctrl-clicking to toggle an entry back off.
+        h.frames(30);
+        h.step(&json!({"click": {"handle": handle_of("ExtrudeA", ex_a)}, "ctrl": true})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: ex_b }], "{mode}");
+        h.frames(30);
+        h.step(&json!({"click": {"handle": handle_of("ExtrudeA", ex_a)}})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: ex_b }, Sel::Feature { id: ex_a }], "{mode}");
+
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Kind::PatternCirc { count, angle } = &mut d.kind {
+            *count = "4".into();
+            *angle = "360 deg".into();
+        }
+        d.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+        let commands = apply_commands(&h.app, d).unwrap();
+        assert_eq!(commands[0].1["features"], json!(["ExtrudeB", "ExtrudeA"]), "{mode}");
+        if mode == "bottom" {
+            for (cmd, params) in commands {
+                h.app.run(&cmd, params).unwrap();
+            }
+            let vol = crate::open_meshing::session_world(&h.app.session).bodies[0].mesh().measure().volume;
+            assert!((vol - 66_000.0).abs() < 1e-2, "4x circular pattern of both extrudes: {vol}");
+        }
+    }
+}
+
+/// #28549: all Pattern dialogs and Mirror switch Object Type when picking features or bodies from
+/// the Browser/History while Objects is active, keep saved items per mode, leave sketches and
+/// construction planes untouched, and keep Bodies untouched while Axis/Plane is active.
+#[test]
+fn pattern_and_mirror_switch_object_type_on_browser_and_history_picks() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.tree.expanded.insert("c0/bodies".into());
+    h.app.tree.expanded.insert("c0/features".into());
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [10, 0, 10], "radius": 3, "height": 5, "operation": "join", "name": "Boss"})).unwrap();
+    let boss = h.app.session.doc.find_feature("Boss").unwrap().id;
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "PathSk"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let plane = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})).unwrap()["feature"].as_u64().unwrap();
+    let _ = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+
+    for cmd in ["solid.pattern.rectangular", "solid.pattern.circular", "solid.pattern.path", "solid.mirror"] {
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.start(cmd);
+        h.frames(4);
+
+        // Clicking a sketch or construction plane does not switch Bodies to Features.
+        h.step(&json!({"click": {"handle": "timeline:PathSk"}})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, BODIES, "{cmd}: sketch keeps Bodies");
+        assert_eq!(h.app.dialog.as_ref().unwrap().error.as_deref(), Some(SKETCH_NOT_OBJECT), "{cmd}");
+        h.step(&json!({"click": {"handle": "timeline:Mid"}})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, BODIES, "{cmd}: plane keeps Bodies");
+
+        // Clicking a modeling feature switches Bodies -> Features and picks it.
+        h.step(&json!({"click": {"handle": "timeline:Boss"}})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{cmd}: Boss switches to Features");
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: boss }], "{cmd}");
+        assert!(d.error.is_none(), "{cmd}: clears prior sketch hint");
+
+        // Clicking a body in the Browser while Features is active switches back to Bodies and
+        // preserves the picked feature for when Features is entered again.
+        h.step(&json!({"click": {"browser": "Base"}})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, BODIES, "{cmd}: Base switches back to Bodies");
+        assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Base".into() }], "{cmd}");
+
+        h.step(&json!({"click": {"handle": format!("row:browser-feature:c0:{boss}")}})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{cmd}: returns to Features");
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: boss }], "{cmd}: restores prior feature");
+
+        if cmd != "solid.mirror" {
+            mirror_object_type(&mut h, "Components");
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, crate::selection::OCCURRENCES, "{cmd}");
+            h.frames(30);
+            h.step(&json!({"click": {"handle": "timeline:Boss"}})).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{cmd}: Components -> Features");
+            assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: boss }], "{cmd}");
+        }
+
+        // While another input (Axis/Direction/Plane) is active, clicking a feature in the timeline
+        // does not overwrite Bodies.
+        mirror_object_type(&mut h, "Bodies");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Base".into() }];
+        h.app.dialog.as_mut().unwrap().active = 1;
+        assert!(!crate::timeline::pick_feature_into_dialog(&mut h.app, boss, egui::Modifiers::NONE));
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, BODIES, "{cmd}: active=1 preserves Bodies");
+        assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Base".into() }], "{cmd}");
+        let _ = plane;
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.settle();
+    }
+
+    // Editing a Bodies circular pattern and picking a feature in Timeline switches to Features
+    // while keeping the saved body in other_objects[0].
+    h.app.run("solid.pattern.circular", json!({"bodies": ["Base"], "axis": "Z", "count": 2, "angle": "180 deg"})).unwrap();
+    let pat_str = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": pat_str}})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, BODIES);
+    h.step(&json!({"click": {"handle": "timeline:Boss"}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+    assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: boss }]);
+    assert_eq!(d.other_objects[0], vec![Sel::Body { name: "Base".into() }]);
+}
+
 form_case!(loft, "solid.loft", ["Operation", "Start continuity", "End continuity"]);
 form_case!(sweep, "solid.sweep", ["Orientation"]);
 form_case!(offset_plane, "construct.plane.offset", ["Distance"]);
