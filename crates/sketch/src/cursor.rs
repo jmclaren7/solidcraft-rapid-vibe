@@ -86,8 +86,7 @@ fn move_cursor_towards(
     }
     let problem = sk.clone();
     let lay = layout(&problem, &Hold::default());
-    let active: Vec<_> =
-        points.iter().filter(|(_, w)| w.x != 0.0 || w.y != 0.0).filter_map(|(p, w)| Some((lay.pvar.get(*p).copied().flatten()?, *w))).collect();
+    let active: Vec<_> = points.iter().filter(|(_, w)| w.x != 0.0 || w.y != 0.0).filter_map(|(p, w)| Some((lay.point_xy_var(*p)?, *w))).collect();
     let Some(&(px, _)) = active.first() else { return false };
     let (blocks, _) = build_blocks(&problem, &lay, &points_on_curves(&problem));
     let mut parent: Vec<usize> = (0..lay.n).collect();
@@ -382,7 +381,7 @@ fn target_step(z: &[Vec<f64>], axes: &[(usize, Vec2)], error: Vec2) -> Vec<f64> 
 
 fn apply(sk: &mut Sketch, lay: &Layout, x: &[f64]) {
     for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten()
+        if let Some(v) = lay.point_xy_var(i)
             && let (Some(a), Some(b)) = (x.get(v), x.get(v + 1))
         {
             p.pos = Vec2::new(*a, *b);
