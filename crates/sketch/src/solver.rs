@@ -172,14 +172,32 @@ impl SolveReport {
     }
 }
 
-/// Variable layout: point → (x var, y var), circle → radius var. The point coordinates come
-/// first, in pairs (variables `0..points`), then the radii.
-struct Layout {
-    pvar: Vec<Option<usize>>,
-    rvar: Vec<Option<usize>>,
-    n: usize,
+/// Variable mapping for a sketch point in a solve or freedom analysis layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PointVar {
+    /// Locked, held, or outside an open group.
+    None,
+    /// Full 2D `(x, y)` variables at `[v, v + 1]`.
+    XY(usize),
+    /// Single variable `x[v]` moving `base` along unit `normal`: used in freedom/rank analysis
+    /// for defining endpoints of infinite lines whose along-line position carries no geometry.
+    Normal { v: usize, base: Vec2, normal: Vec2 },
+}
+
+/// Variable layout: point unknowns → 2D `(x, y)` or 1D normal scalar (variables `0..points`),
+/// then circle/ellipse radii (`points..n`).
+pub(super) struct Layout {
+    pub(super) pvar: Vec<PointVar>,
+    pub(super) rvar: Vec<Option<usize>>,
+    pub(super) n: usize,
     /// The point coordinates' variables: `0..points`.
     points: usize,
+    /// Per variable `0..points`: the first variable of the unknown unit it belongs to.
+    point_unit: Vec<usize>,
+    /// Per variable `0..points`: the variable width (`2` for `XY`, `1` for `Normal`) of its unit.
+    point_width: Vec<usize>,
+    /// Per variable `0..n`: base coordinate scale for `Normal` variables (0 for `XY`/radii).
+    var_scale: Vec<f64>,
     /// Per variable: a coordinate of a point held on a curve (point on curve, midpoint), which
     /// a solve slides along it before moving the curve (see [`SLIDE_WEIGHT`]).
     slide: Vec<bool>,
@@ -190,17 +208,83 @@ struct Layout {
 }
 
 impl Layout {
-    /// The variable is a point coordinate.
+    fn from_parts(pvar: Vec<PointVar>, rvar: Vec<Option<usize>>, points: usize, n: usize, slide: Vec<bool>, heavy: Vec<bool>) -> Self {
+        let mut point_unit = vec![0; points];
+        let mut point_width = vec![0; points];
+        let mut var_scale = vec![0.0; n];
+        for pv in &pvar {
+            match *pv {
+                PointVar::None => {}
+                PointVar::XY(v) => {
+                    for off in 0..2 {
+                        if let Some(u) = point_unit.get_mut(v + off) {
+                            *u = v;
+                        }
+                        if let Some(w) = point_width.get_mut(v + off) {
+                            *w = 2;
+                        }
+                    }
+                }
+                PointVar::Normal { v, base, .. } => {
+                    if let Some(u) = point_unit.get_mut(v) {
+                        *u = v;
+                    }
+                    if let Some(w) = point_width.get_mut(v) {
+                        *w = 1;
+                    }
+                    if let Some(s) = var_scale.get_mut(v) {
+                        *s = base.x.abs().max(base.y.abs());
+                    }
+                }
+            }
+        }
+        Self { pvar, rvar, n, points, point_unit, point_width, var_scale, slide, heavy }
+    }
+
+    /// A zero-variable layout where every point and radius reads its stored sketch value.
+    pub(super) fn fixed_for(sk: &Sketch) -> Self {
+        Self::from_parts(vec![PointVar::None; sk.points.len()], vec![None; sk.curves.len()], 0, 0, Vec::new(), Vec::new())
+    }
+
+    /// The variable is a point unknown.
     fn is_point(&self, v: usize) -> bool {
         v < self.points
     }
-    /// The first variable of the unknown `v` belongs to: its point's x, or the radius itself.
-    fn unit(&self, v: usize) -> usize {
-        if self.is_point(v) { v & !1 } else { v }
+    /// The variable belongs to a full 2D `(x, y)` point unknown (not a 1D `Normal` point).
+    fn is_xy_point_var(&self, v: usize) -> bool {
+        self.is_point(v) && self.width(v) == 2
+    }
+    /// The first variable of the unknown `v` belongs to: its point's first variable, or the radius itself.
+    pub(super) fn unit(&self, v: usize) -> usize {
+        if self.is_point(v) { self.point_unit.get(v).copied().unwrap_or(v) } else { v }
     }
     /// The variables of the unknown starting at `first`.
     fn width(&self, first: usize) -> usize {
-        if self.is_point(first) { 2 } else { 1 }
+        if self.is_point(first) { self.point_width.get(first).copied().unwrap_or(1) } else { 1 }
+    }
+    /// The first variable of point `p` when it has full 2D `(x, y)` coordinates.
+    pub(super) fn point_xy_var(&self, p: usize) -> Option<usize> {
+        match self.pvar.get(p).copied().unwrap_or(PointVar::None) {
+            PointVar::XY(v) => Some(v),
+            PointVar::None | PointVar::Normal { .. } => None,
+        }
+    }
+    /// Whether `variable` belongs to point `p` in this layout.
+    fn point_owns_var(&self, p: usize, variable: usize) -> bool {
+        match self.pvar.get(p).copied().unwrap_or(PointVar::None) {
+            PointVar::XY(v) => variable == v || variable == v + 1,
+            PointVar::Normal { v, .. } => variable == v,
+            PointVar::None => false,
+        }
+    }
+    /// Whether point `p` is determined under `det`.
+    fn point_det(&self, p: usize, det: &[bool]) -> bool {
+        let vdet = |v: usize| det.get(v).copied().unwrap_or(false);
+        match self.pvar.get(p).copied().unwrap_or(PointVar::None) {
+            PointVar::XY(v) => vdet(v) && vdet(v + 1),
+            PointVar::Normal { v, .. } => vdet(v),
+            PointVar::None => true,
+        }
     }
 }
 
@@ -225,14 +309,14 @@ pub(crate) fn held_points(sk: &Sketch, hold: &Hold) -> Vec<bool> {
 
 fn layout(sk: &Sketch, hold: &Hold) -> Layout {
     let mut n = 0;
-    let pvar: Vec<Option<usize>> = held_points(sk, hold)
+    let pvar: Vec<PointVar> = held_points(sk, hold)
         .iter()
         .map(|f| {
             if *f {
-                None
+                PointVar::None
             } else {
                 n += 2;
-                Some(n - 2)
+                PointVar::XY(n - 2)
             }
         })
         .collect();
@@ -260,9 +344,9 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
     let mut slide = vec![false; n];
     for c in &sk.constraints {
         if let ConstraintKind::PointOnCurve { p, .. } | ConstraintKind::PointAlong { p, .. } | ConstraintKind::Midpoint { p, .. } = c.kind
-            && let Some(Some(v)) = pvar.get(p)
+            && let Some(PointVar::XY(v)) = pvar.get(p).copied()
         {
-            for k in [*v, *v + 1] {
+            for k in [v, v + 1] {
                 if let Some(s) = slide.get_mut(k) {
                     *s = true;
                 }
@@ -276,8 +360,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
             && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cc| &cc.kind)
         {
             for pt in [*a, *b] {
-                if let Some(Some(v)) = pvar.get(pt) {
-                    for k in [*v, *v + 1] {
+                if let Some(PointVar::XY(v)) = pvar.get(pt).copied() {
+                    for k in [v, v + 1] {
                         if let Some(h) = heavy.get_mut(k) {
                             *h = true;
                         }
@@ -286,7 +370,7 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
             }
         }
     }
-    Layout { pvar, rvar, n, points, slide, heavy }
+    Layout::from_parts(pvar, rvar, points, n, slide, heavy)
 }
 
 /// Read-only view of the sketch with variable values substituted.
@@ -298,9 +382,10 @@ struct State<'a> {
 
 impl State<'_> {
     fn p(&self, i: usize) -> Vec2 {
-        match self.lay.pvar.get(i).copied().flatten() {
-            Some(v) => Vec2::new(self.x.get(v).copied().unwrap_or(0.0), self.x.get(v + 1).copied().unwrap_or(0.0)),
-            None => self.sk.points.get(i).map(|p| p.pos).unwrap_or_default(),
+        match self.lay.pvar.get(i).copied().unwrap_or(PointVar::None) {
+            PointVar::XY(v) => Vec2::new(self.x.get(v).copied().unwrap_or(0.0), self.x.get(v + 1).copied().unwrap_or(0.0)),
+            PointVar::Normal { v, base, normal } => base + normal * self.x.get(v).copied().unwrap_or(0.0),
+            PointVar::None => self.sk.points.get(i).map(|p| p.pos).unwrap_or_default(),
         }
     }
     fn line(&self, l: usize) -> (Vec2, Vec2) {
@@ -1028,7 +1113,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
 /// What a dimension measures on the sketch as it stands (mm, radians for angles); `None` for a
 /// constraint that is not a dimension.
 pub fn measure_dimension(sk: &Sketch, k: &ConstraintKind) -> Option<f64> {
-    let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let lay = Layout::fixed_for(sk);
     measure(&State { sk, lay: &lay, x: &[] }, k).filter(|v| v.is_finite())
 }
 
@@ -1039,7 +1124,7 @@ pub fn point_along(sk: &Sketch, c: usize, at: f64) -> Option<Vec2> {
     if !(at.is_finite() && (0.0..=1.0).contains(&at)) {
         return None;
     }
-    let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let lay = Layout::fixed_for(sk);
     crate::curves::point_along(&State { sk, lay: &lay, x: &[] }.segs(c), at).filter(|p| p.x.is_finite() && p.y.is_finite())
 }
 
@@ -1320,12 +1405,16 @@ fn block_vars(sk: &Sketch, lay: &Layout, b: &Block) -> (Vec<usize>, bool) {
     let mut v = Vec::new();
     let mut constant = false;
     // Adds a point's variables; true when it is a constant.
-    let pt = |v: &mut Vec<usize>, p: usize| match lay.pvar.get(p).copied().flatten() {
-        Some(x) => {
+    let pt = |v: &mut Vec<usize>, p: usize| match lay.pvar.get(p).copied().unwrap_or(PointVar::None) {
+        PointVar::XY(x) => {
             v.extend([x, x + 1]);
             false
         }
-        None => true,
+        PointVar::Normal { v: x, .. } => {
+            v.push(x);
+            false
+        }
+        PointVar::None => true,
     };
     for r in block_refs(sk, b) {
         let (c, fits): (usize, fn(&CurveKind) -> bool) = match r {
@@ -1443,9 +1532,10 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
 /// of its magnitude cancel at coincidence. Use a unit radial subgradient there, or the
 /// signed line normal. Once separated, ordinary central differences apply again.
 fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
-    let point = |p: usize, gradient: Vec2| match s.lay.pvar.get(p).copied().flatten() {
-        Some(first) if v == first => gradient.x,
-        Some(first) if v == first + 1 => gradient.y,
+    let point = |p: usize, gradient: Vec2| match s.lay.pvar.get(p).copied().unwrap_or(PointVar::None) {
+        PointVar::XY(first) if v == first => gradient.x,
+        PointVar::XY(first) if v == first + 1 => gradient.y,
+        PointVar::Normal { v: pv, normal, .. } if v == pv => gradient.dot(normal),
         _ => 0.0,
     };
     match b {
@@ -1520,18 +1610,20 @@ fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(
             grad.push((var, val));
         }
     };
-    if let Some(vx) = s.lay.pvar.get(*p).copied().flatten() {
-        add(vx, hit.normal.x);
-        add(vx + 1, hit.normal.y);
-    }
+    let mut add_point = |pt_idx: usize, weight: f64| match s.lay.pvar.get(pt_idx).copied().unwrap_or(PointVar::None) {
+        PointVar::XY(vx) => {
+            add(vx, weight * hit.normal.x);
+            add(vx + 1, weight * hit.normal.y);
+        }
+        PointVar::Normal { v, normal, .. } => add(v, weight * hit.normal.dot(normal)),
+        PointVar::None => {}
+    };
+    add_point(*p, 1.0);
     for r in 0..=hit.degree {
         let &cp_local = hit.cp_indices.get(r)?;
         let &pt_idx = pts.get(cp_local)?;
         let &weight = hit.basis.get(r)?;
-        if let Some(vx) = s.lay.pvar.get(pt_idx).copied().flatten() {
-            add(vx, -weight * hit.normal.x);
-            add(vx + 1, -weight * hit.normal.y);
-        }
+        add_point(pt_idx, -weight);
     }
     Some((hit.signed_dist, grad))
 }
@@ -1794,17 +1886,33 @@ impl SparseSystem {
 /// usual coordinate-sized step can cross its other end and measure a half-turn instead
 /// of the local slope when the saved defining points are very close (#11001).
 fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, value: f64) -> f64 {
-    let mut step = 1e-7 * value.abs().max(1.0);
-    let Block::User(_, kind) = block else { return step };
-    let lines = match **kind {
-        ConstraintKind::Angle { a, b, .. } => [Some(a), Some(b)],
-        ConstraintKind::LineAngle { l, .. } => [Some(l), None],
-        ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } if s.sk.curves.get(l).is_some_and(|c| c.infinite) => [Some(l), None],
-        _ => return step,
+    let scale = s.lay.var_scale.get(variable).copied().unwrap_or(0.0);
+    let coord_scale = value.abs().max(scale);
+    let mut step = 1e-7 * coord_scale.max(1.0);
+    let floor = coord_scale * f64::EPSILON * 8.0;
+    let kind = match block {
+        Block::User(_, k) | Block::TangentAt(_, k, _) => k,
+        _ => return step.max(floor),
+    };
+    let lines: [Option<usize>; 3] = match **kind {
+        ConstraintKind::Angle { a, b, .. }
+        | ConstraintKind::Parallel { a, b }
+        | ConstraintKind::Perpendicular { a, b }
+        | ConstraintKind::Collinear { a, b }
+        | ConstraintKind::Tangent { a, b } => [Some(a), Some(b), None],
+        ConstraintKind::SymmetricLines { a, b, l } => [Some(a), Some(b), Some(l)],
+        ConstraintKind::PointOnCurve { c: l, .. } => [Some(l), None, None],
+        ConstraintKind::PointLineDistance { l, .. }
+        | ConstraintKind::LineCircleDistance { l, .. }
+        | ConstraintKind::Symmetric { l, .. }
+        | ConstraintKind::LineAngle { l, .. }
+        | ConstraintKind::LinearDiameter { l, .. } => [Some(l), None, None],
+        ConstraintKind::Horizontal { l } | ConstraintKind::Vertical { l } if s.sk.curves.get(l).is_some_and(|c| c.infinite) => [Some(l), None, None],
+        _ => return step.max(floor),
     };
     for l in lines.into_iter().flatten() {
         let Some(CurveKind::Line { a, b }) = s.sk.curves.get(l).filter(|c| c.infinite).map(|c| &c.kind) else { continue };
-        let depends = [a, b].into_iter().any(|&p| s.lay.pvar.get(p).copied().flatten().is_some_and(|v| variable == v || variable == v + 1));
+        let depends = [*a, *b].into_iter().any(|p| s.lay.point_owns_var(p, variable));
         if depends {
             let length = (s.p(*b) - s.p(*a)).len();
             if length > 0.0 {
@@ -1813,7 +1921,7 @@ fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, 
         }
     }
     // Keep both samples representable when the sketch is far from its origin.
-    step.max(value.abs() * f64::EPSILON * 8.0)
+    step.max(floor)
 }
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -1955,7 +2063,14 @@ fn run_key(
     key.bytes(sk.solve_fingerprint().as_bytes());
     key.usize(lay.n);
     key.usize(lay.points);
-    for v in lay.pvar.iter().chain(&lay.rvar) {
+    for v in &lay.pvar {
+        match *v {
+            PointVar::None => key.usize(usize::MAX),
+            PointVar::XY(x) => key.usize(x),
+            PointVar::Normal { v, .. } => key.usize(v),
+        }
+    }
+    for v in &lay.rvar {
         key.usize(v.unwrap_or(usize::MAX));
     }
     for (slide, heavy) in lay.slide.iter().zip(&lay.heavy) {
@@ -2385,8 +2500,8 @@ fn columns(col: &mut [usize], keep: &[usize], all: &[usize]) {
 }
 
 /// The variables of `vars` neither pinned nor of the point at `anchor` (sorted, as `vars`).
-fn unpinned(vars: &[usize], pin: &[bool], anchor: Option<usize>) -> Vec<usize> {
-    let anchored = |v: usize| anchor.is_some_and(|a| v == a || v == a + 1);
+fn unpinned(lay: &Layout, vars: &[usize], pin: &[bool], anchor: Option<usize>) -> Vec<usize> {
+    let anchored = |v: usize| anchor.is_some_and(|a| lay.unit(v) == a);
     vars.iter().zip(pin).filter(|(v, p)| !**p && !anchored(**v)).map(|(v, _)| *v).collect()
 }
 
@@ -2610,7 +2725,8 @@ impl Nearby<'_, '_> {
         if !(peak > 0.0) {
             return None;
         }
-        let size = self.rest.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
+        let size =
+            self.rest.iter().fold(1.0_f64, |s, v| s.max(x.get(*v).copied().unwrap_or(0.0).abs()).max(lay.var_scale.get(*v).copied().unwrap_or(0.0)));
         let step = NEARBY_STEP * size / peak;
         let mut y = x.to_vec();
         for (v, d) in self.rest.iter().zip(&dir) {
@@ -3166,7 +3282,7 @@ impl Sketch {
 fn initial_x(sk: &Sketch, lay: &Layout) -> Vec<f64> {
     let mut x = vec![0.0; lay.n];
     for (i, p) in sk.points.iter().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
+        if let Some(v) = lay.point_xy_var(i) {
             set_point(&mut x, v, p.pos);
         }
     }
@@ -3411,7 +3527,7 @@ fn carry_with_seeded(
     sk: &Sketch,
     on_curve: &[(usize, usize)],
 ) {
-    let var = |p: usize| lay.pvar.get(p).copied().flatten();
+    let var = |p: usize| lay.point_xy_var(p);
     let built = |v: usize| constructed.get(v).copied().unwrap_or(false);
     // How far the seed moved the centre `c`, when it constructed it and moved it at all.
     let moved = |c: usize| {
@@ -3469,8 +3585,8 @@ fn nudge_line_angles(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
             continue;
         }
         let d = Vec2::from_angle((pb - pa).angle() - delta.signum() * 0.01) * pa.dist(pb);
-        let (point, at) = if lay.pvar.get(*b).copied().flatten().is_some() { (*b, pa + d) } else { (*a, pb - d) };
-        if let Some(index) = lay.pvar.get(point).copied().flatten() {
+        let (point, at) = if lay.point_xy_var(*b).is_some() { (*b, pa + d) } else { (*a, pb - d) };
+        if let Some(index) = lay.point_xy_var(point) {
             set_point(x, index, at);
         }
     }
@@ -3687,7 +3803,7 @@ fn lift_arc_centres(lay: &Layout, x: &mut [f64], arcs: &[ChordArc]) {
     let mut lifts: Vec<SharedCentre> = Vec::new();
     let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for a in arcs {
-        let Some(v) = lay.pvar.get(a.centre).copied().flatten() else { continue };
+        let Some(v) = lay.point_xy_var(a.centre) else { continue };
         let m = a.radius * ARC_LIFT;
         match index.get(&v) {
             Some(&i) => lifts[i].arcs.push((a.off, m)),
@@ -3950,7 +4066,7 @@ impl ValueEdit {
 /// sides of unsigned offsets. Each with the constraints that set it; capped.
 fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> {
     use std::collections::{BTreeMap, BTreeSet};
-    let free = |p: usize| s.lay.pvar.get(p).copied().flatten().is_some();
+    let free = |p: usize| s.lay.point_xy_var(p).is_some();
     let line = |l: usize| match s.sk.curves.get(l).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) => Some((*a, *b)),
         _ => None,
@@ -4546,7 +4662,7 @@ fn keep_symmetry_lengths(
     lines.dedup_by_key(|(line, ..)| *line);
     let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
     // A point's variables when they are this component's.
-    let free = |p: usize| lay.pvar.get(p).copied().flatten().filter(|v| col.get(*v).is_some_and(|c| *c != usize::MAX));
+    let free = |p: usize| lay.point_xy_var(p).filter(|v| col.get(*v).is_some_and(|c| *c != usize::MAX));
     let mut moves: Vec<(usize, Vec2)> = Vec::new();
     let mut held: Vec<ConstraintKind> = Vec::new();
     {
@@ -4608,6 +4724,341 @@ fn keep_symmetry_lengths(
         }
     }
     (its, None)
+}
+
+type Components = (Vec<(usize, Vec<usize>, Vec<usize>)>, Vec<usize>);
+
+fn components_of(n: usize, blocks: &[(Block<'_>, Vec<usize>)]) -> Components {
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (_, vars) in blocks {
+        if let Some(&first) = vars.first() {
+            for &v in vars.iter().skip(1) {
+                union(&mut parent, first, v);
+            }
+        }
+    }
+    let mut comps: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new(); // (root, vars, block idx)
+    let mut comp_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for v in 0..n {
+        let r = find(&mut parent, v);
+        match comp_of.get(&r) {
+            Some(&k) => {
+                if let Some(c) = comps.get_mut(k) {
+                    c.1.push(v);
+                }
+            }
+            None => {
+                comp_of.insert(r, comps.len());
+                comps.push((r, vec![v], Vec::new()));
+            }
+        }
+    }
+    let mut constant_blocks = Vec::new();
+    for (bi, (_, vars)) in blocks.iter().enumerate() {
+        match vars.first() {
+            Some(&v) => {
+                let r = find(&mut parent, v);
+                if let Some(c) = comp_of.get(&r).and_then(|k| comps.get_mut(*k)) {
+                    c.2.push(bi);
+                }
+            }
+            None => constant_blocks.push(bi),
+        }
+    }
+    (comps, constant_blocks)
+}
+
+/// For freedom/rank/redundancy analysis at pose `x`, defining endpoints of an infinite line whose
+/// along-line position carries no geometry only contribute 1 normal degree of freedom rather than
+/// 2 `(x, y)` coordinates (#28843). Returns `None` when every free point keeps 2D `(x, y)`.
+fn analysis_layout(sk: &Sketch, lay: &Layout, x: &[f64], blocks: &[(Block<'_>, Vec<usize>)], left_out: &carried::Carried<'_>) -> Option<Layout> {
+    if !sk.curves.iter().any(|c| c.infinite && !c.fixed && c.link.is_none()) {
+        return None;
+    }
+    let np = sk.points.len();
+    let nc = sk.curves.len();
+    let mut curve_count = vec![0usize; np];
+    for c in &sk.curves {
+        for p in c.kind.point_ids() {
+            if let Some(cnt) = curve_count.get_mut(p) {
+                *cnt += 1;
+            }
+        }
+    }
+
+    let state = State { sk, lay, x };
+    let mut line_blocked = vec![false; nc];
+    let mut has_horizontal = vec![false; nc];
+    let mut has_vertical = vec![false; nc];
+    let mut pt_blocked = vec![false; np];
+    let mut pt_has_dx = vec![false; np];
+    let mut pt_has_dy = vec![false; np];
+    let mut pt_line_dists: Vec<(usize, usize)> = Vec::new();
+    let mut parallel_pairs: Vec<(usize, usize)> = Vec::new();
+
+    left_out.mark_points(&mut pt_blocked);
+    for (b, _) in blocks {
+        match b {
+            Block::Closure { a, b } => {
+                for p in [*a, *b] {
+                    if let Some(m) = pt_blocked.get_mut(p) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::Arc { c, a, b } => {
+                for p in [*c, *a, *b] {
+                    if let Some(m) = pt_blocked.get_mut(p) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::Frame { p, o, x: fx, .. } => {
+                for q in [*p, *o, *fx] {
+                    if let Some(m) = pt_blocked.get_mut(q) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::FrameLength { o, x: fx, .. } | Block::FrameRadius { o, x: fx, .. } => {
+                for q in [*o, *fx] {
+                    if let Some(m) = pt_blocked.get_mut(q) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::Carried(m) => {
+                for q in [m.o, m.x] {
+                    if let Some(slot) = pt_blocked.get_mut(q) {
+                        *slot = true;
+                    }
+                }
+            }
+            Block::Offset(o) => {
+                let (pts, curves) = o.reads();
+                for p in pts {
+                    if let Some(m) = pt_blocked.get_mut(p) {
+                        *m = true;
+                    }
+                }
+                for c in curves {
+                    if let Some(m) = line_blocked.get_mut(c) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::Pattern(pat) => {
+                let (pts, lines) = pat.reads();
+                for p in pts {
+                    if let Some(m) = pt_blocked.get_mut(p) {
+                        *m = true;
+                    }
+                }
+                for l in lines {
+                    if let Some(m) = line_blocked.get_mut(l) {
+                        *m = true;
+                    }
+                }
+            }
+            Block::TangentAt(_, _, tp) => {
+                if let Some(m) = pt_blocked.get_mut(*tp) {
+                    *m = true;
+                }
+            }
+            Block::User(..) => {}
+        }
+    }
+
+    for c in &sk.constraints {
+        if c.driven {
+            continue;
+        }
+        use ConstraintKind::*;
+        let mut block_curve = |ci: usize| {
+            if let Some(b) = line_blocked.get_mut(ci) {
+                *b = true;
+            }
+        };
+        let mut block_pt = |p: usize| {
+            if let Some(b) = pt_blocked.get_mut(p) {
+                *b = true;
+            }
+        };
+        match c.kind {
+            Length { l, .. } => block_curve(l),
+            Equal { a, b } => {
+                if matches!(sk.curves.get(a).map(|cu| &cu.kind), Some(CurveKind::Line { .. }))
+                    || matches!(sk.curves.get(b).map(|cu| &cu.kind), Some(CurveKind::Line { .. }))
+                {
+                    block_curve(a);
+                    block_curve(b);
+                }
+            }
+            Midpoint { p, l } => {
+                block_pt(p);
+                block_curve(l);
+            }
+            PointAlong { p, c, .. } => {
+                block_pt(p);
+                block_curve(c);
+            }
+            Horizontal { l } => {
+                if let Some(h) = has_horizontal.get_mut(l) {
+                    *h = true;
+                }
+            }
+            Vertical { l } => {
+                if let Some(v) = has_vertical.get_mut(l) {
+                    *v = true;
+                }
+            }
+            Parallel { a, b } | Collinear { a, b } => parallel_pairs.push((a, b)),
+            Coincident { p, q } | HorizontalPoints { p, q } | VerticalPoints { p, q } | Distance { p, q, .. } | Symmetric { p, q, .. } => {
+                block_pt(p);
+                block_pt(q);
+            }
+            PointOnCurve { p, .. } | LinearDiameter { p, .. } | PointCircleDistance { p, .. } => block_pt(p),
+            PatternPoint { p, q, center, .. } => {
+                block_pt(p);
+                block_pt(q);
+                if let Some(cp) = center {
+                    block_pt(cp);
+                }
+            }
+            DistanceX { p, q, .. } => {
+                if let Some(v) = pt_has_dx.get_mut(p) {
+                    *v = true;
+                }
+                if let Some(v) = pt_has_dx.get_mut(q) {
+                    *v = true;
+                }
+            }
+            DistanceY { p, q, .. } => {
+                if let Some(v) = pt_has_dy.get_mut(p) {
+                    *v = true;
+                }
+                if let Some(v) = pt_has_dy.get_mut(q) {
+                    *v = true;
+                }
+            }
+            PointLineDistance { p, l, .. } => pt_line_dists.push((p, l)),
+            OffsetDistance { .. }
+            | PatternSpacing { .. }
+            | PatternRadius { .. }
+            | Perpendicular { .. }
+            | Tangent { .. }
+            | Concentric { .. }
+            | LineCircleDistance { .. }
+            | CircleCircleDistance { .. }
+            | LineAngle { .. }
+            | ArcSweep { .. }
+            | SlotOverallLength { .. }
+            | Radius { .. }
+            | Diameter { .. }
+            | ArcLength { .. }
+            | Angle { .. }
+            | Smooth { .. }
+            | SymmetricLines { .. }
+            | Fix { .. }
+            | Pierce { .. } => {}
+        }
+    }
+
+    let mut normal_for: Vec<Option<(Vec2, Vec2)>> = vec![None; np];
+    for (ci, c) in sk.curves.iter().enumerate() {
+        if !(c.infinite && !c.fixed && c.link.is_none()) || line_blocked.get(ci).copied().unwrap_or(true) {
+            continue;
+        }
+        let CurveKind::Line { a, b } = c.kind else { continue };
+        if a == b {
+            continue;
+        }
+        let (pa, pb) = (state.p(a), state.p(b));
+        if !(pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite()) {
+            continue;
+        }
+        let Some(dir) = (pb - pa).normalized() else { continue };
+        let normal = dir.perp();
+        let line_horiz = has_horizontal.get(ci).copied().unwrap_or(false) && dir.y.abs() <= 1e-6;
+        let line_vert = has_vertical.get(ci).copied().unwrap_or(false) && dir.x.abs() <= 1e-6;
+
+        for pt in [a, b] {
+            if lay.point_xy_var(pt).is_none() || curve_count.get(pt) != Some(&1) || pt_blocked.get(pt).copied().unwrap_or(true) {
+                continue;
+            }
+            if pt_has_dx.get(pt).copied().unwrap_or(false) && !line_vert {
+                continue;
+            }
+            if pt_has_dy.get(pt).copied().unwrap_or(false) && !line_horiz {
+                continue;
+            }
+            let pld_ok = pt_line_dists.iter().filter(|&&(q, _)| q == pt).all(|&(_, ref_l)| {
+                (parallel_pairs.contains(&(ci, ref_l)) || parallel_pairs.contains(&(ref_l, ci)))
+                    && matches!(
+                        sk.curves.get(ref_l).map(|cu| &cu.kind),
+                        Some(CurveKind::Line { a: ra, b: rb })
+                            if (state.p(*rb) - state.p(*ra)).normalized().is_some_and(|rdir| dir.cross(rdir).abs() <= 1e-6)
+                    )
+            });
+            if !pld_ok {
+                continue;
+            }
+            if let Some(slot) = normal_for.get_mut(pt) {
+                *slot = Some((state.p(pt), normal));
+            }
+        }
+    }
+
+    if normal_for.iter().all(Option::is_none) {
+        return None;
+    }
+
+    let mut n = 0;
+    let pvar: Vec<PointVar> = (0..np)
+        .map(|p| match (lay.point_xy_var(p), normal_for.get(p).copied().flatten()) {
+            (None, _) => PointVar::None,
+            (Some(_), Some((base, normal))) => {
+                n += 1;
+                PointVar::Normal { v: n - 1, base, normal }
+            }
+            (Some(_), None) => {
+                n += 2;
+                PointVar::XY(n - 2)
+            }
+        })
+        .collect();
+    let points = n;
+    let rvar: Vec<Option<usize>> = lay
+        .rvar
+        .iter()
+        .map(|r| {
+            r.map(|_| {
+                n += 1;
+                n - 1
+            })
+        })
+        .collect();
+    Some(Layout::from_parts(pvar, rvar, points, n, vec![false; n], vec![false; n]))
+}
+
+fn analysis_x(a_lay: &Layout, lay: &Layout, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a_lay.n];
+    for (p, &pv) in a_lay.pvar.iter().enumerate() {
+        if let PointVar::XY(av) = pv
+            && let Some(lv) = lay.point_xy_var(p)
+            && let (Some(px), Some(py)) = (x.get(lv), x.get(lv + 1))
+        {
+            set_point(&mut out, av, Vec2::new(*px, *py));
+        }
+    }
+    for (c, &rv) in a_lay.rvar.iter().enumerate() {
+        if let (Some(av), Some(lv)) = (rv, lay.rvar.get(c).copied().flatten())
+            && let (Some(dst), Some(src)) = (out.get_mut(av), x.get(lv))
+        {
+            *dst = *src;
+        }
+    }
+    out
 }
 
 fn solve_inner(
@@ -4678,7 +5129,7 @@ fn solve_inner(
     // Per variable: the seed constructed it (a candidate to stay where it was put, see `pinned`).
     let mut constructed = vec![false; lay.n];
     if crate::construct::switch::seed_on() {
-        let given: Vec<bool> = lay.pvar.iter().map(Option::is_none).collect();
+        let given: Vec<bool> = lay.pvar.iter().map(|p| matches!(p, PointVar::None)).collect();
         // A drag step solves against its reference and moves only held points. Any other solve
         // applies edits: also the one after linked geometry moved, whose reference is the
         // stored state.
@@ -4689,7 +5140,7 @@ fn solve_inner(
         #[cfg(feature = "solver-profiling")]
         drop(seed_timer);
         for (i, (at, how)) in seeded.pos.iter().zip(&seeded.placed_by).enumerate() {
-            if let (Some(at), Some(how), Some(v)) = (at, how, lay.pvar.get(i).copied().flatten())
+            if let (Some(at), Some(how), Some(v)) = (at, how, lay.point_xy_var(i))
                 && how.anchors()
             {
                 set_point(&mut x, v, *at);
@@ -4727,42 +5178,7 @@ fn solve_inner(
     let unseeded = unseeded.map(|plain: Vec<f64>| plain.into_iter().zip(&x).map(|(p, s)| (p != *s).then_some(p)).collect::<Vec<_>>());
 
     // Connected components over variables.
-    let mut parent: Vec<usize> = (0..lay.n).collect();
-    for (_, vars) in &blocks {
-        if let Some(&first) = vars.first() {
-            for &v in vars.iter().skip(1) {
-                union(&mut parent, first, v);
-            }
-        }
-    }
-    let mut comps: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new(); // (root, vars, block idx)
-    let mut comp_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for v in 0..lay.n {
-        let r = find(&mut parent, v);
-        match comp_of.get(&r) {
-            Some(&k) => {
-                if let Some(c) = comps.get_mut(k) {
-                    c.1.push(v);
-                }
-            }
-            None => {
-                comp_of.insert(r, comps.len());
-                comps.push((r, vec![v], Vec::new()));
-            }
-        }
-    }
-    let mut constant_blocks = Vec::new();
-    for (bi, (_, vars)) in blocks.iter().enumerate() {
-        match vars.first() {
-            Some(&v) => {
-                let r = find(&mut parent, v);
-                if let Some(c) = comp_of.get(&r).and_then(|k| comps.get_mut(*k)) {
-                    c.2.push(bi);
-                }
-            }
-            None => constant_blocks.push(bi),
-        }
-    }
+    let (comps, constant_blocks) = components_of(lay.n, &blocks);
     // Column of each variable in the system being solved or analysed (usize::MAX outside it).
     let mut col = vec![usize::MAX; lay.n];
     // Only success matters to a status-only solve: a component LM cannot solve is left as soon
@@ -4801,7 +5217,7 @@ fn solve_inner(
                 let candidate = |v: usize| constructed.get(v).copied().unwrap_or(false);
                 let pin = pinned(sk, &lay, &sub, vars, &mut x, &candidate, Pin::Verified);
                 if pin.contains(&true) {
-                    let rest = unpinned(vars, &pin, None);
+                    let rest = unpinned(&lay, vars, &pin, None);
                     let rest_blocks = blocks_reading(&sub, &rest);
                     columns(&mut col, &rest, vars);
                     let (its, r) = if rest.is_empty() { (0, 0.0) } else { lm_in(sk, &lay, &rest_blocks, &rest, &mut x, &col, budget, give_up) };
@@ -4919,9 +5335,6 @@ fn solve_inner(
     let _analysis_timer = profiling::timer(Phase::Analysis);
     let mut max_residual = left_out.implied_residual(sk, &lay, &mut x);
     let mut failing: Vec<String> = Vec::new();
-    let mut det = vec![false; lay.n];
-    let mut rank = if analysis == Analysis::StatusOnly { 0 } else { left_out.settle_constant(&lay, &mut det) };
-    let mut redundant: Vec<String> = Vec::new();
     let mut degenerate = false;
     // Tangents whose touch-free form is violated (or whose round curve collapsed): named in
     // `failing` only when the sketch failed anyway, so a sketch inside the acceptance tolerance
@@ -4952,12 +5365,8 @@ fn solve_inner(
             }
         }
     };
-    // The pose the analysis reads: the sketch's own, with the centres of the arcs that lie on
-    // their chord a little off them. The radius of such an arc is at a turning point, where it
-    // does not change, to first order, when the centre moves off the chord: a dimension on it
-    // adds no rank there.
-    let mut lifted = lifted_pose(sk, &lay, &x);
-    for (_, vars, bis) in &comps {
+    let mut r_lens = vec![0usize; comps.len()];
+    for (ci, (_, vars, bis)) in comps.iter().enumerate() {
         if oversized(vars) {
             continue;
         }
@@ -4966,6 +5375,9 @@ fn solve_inner(
             continue;
         }
         let (r, _, owner) = system(sk, &lay, &sub, &mut x, false);
+        if let Some(slot) = r_lens.get_mut(ci) {
+            *slot = r.len();
+        }
         check(&r, &owner, &sub, &mut failing);
         // A tangency read at its touch point can hold there while the curves are not tangent (the
         // touch point is not on the line, or not on the round curve): that failure is named by the
@@ -5013,93 +5425,143 @@ fn solve_inner(
             }
             degenerate |= collapsed;
         }
-        if analysis == Analysis::StatusOnly {
-            continue;
-        }
-        // The rank analysis runs on what `pinned` leaves: see there for why that is exact.
-        let floating = bis.iter().all(|bi| !reads_constant.get(*bi).copied().unwrap_or(true));
-        let pin = match vars.iter().copied().find(|v| lay.is_point(*v)) {
-            Some(anchor) if floating => Pin::Floating(anchor),
-            _ => Pin::Anchored,
-        };
-        let pose: &mut [f64] = match lifted.as_mut() {
-            Some(v) => v,
-            None => &mut x,
-        };
-        let pin_flags = pinned(sk, &lay, &sub, vars, &mut *pose, &|_| true, pin);
-        let rest = unpinned(vars, &pin_flags, pin.anchor());
-        columns(&mut col, &rest, vars);
-        let reading = blocks_reading(&sub, &rest);
-        let (_, j, _) = local_system(sk, &lay, &reading, &mut *pose, &col, rest.len());
-        let reduced = Reduced::of(&j, 1e-7);
-        let (rest_det, rest_rank) = if j.rows > 0 { reduced.determined() } else { (vec![false; rest.len()], 0) };
-        let near = Nearby { blocks: &reading, rest: &rest, col: &col };
-        let mut nearby = near.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank, false);
-        let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
-        rank += comp_rank;
-        // More rows than rank: some constraint may be implied by the others.
-        if analysis == Analysis::Full && r.len() > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
-            let (dependent, _) = redundancy::dependent_blocks(sk, &lay, &sub, vars, &mut x, lifted.as_deref_mut(), None);
-            for ((b, _), d) in sub.iter().zip(dependent) {
-                if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
-                    && !redundant.contains(&c.id)
-                {
-                    redundant.push(c.id.clone());
-                }
-            }
-        }
-        for (&v, pinned) in vars.iter().zip(&pin_flags) {
-            let flag = match rest.binary_search(&v) {
-                Ok(k) => rest_det.get(k).copied().unwrap_or(false),
-                Err(_) => *pinned,
-            };
-            // A floating component's translation moves every point.
-            let moves = matches!(pin, Pin::Floating(_)) && lay.is_point(v);
-            if let Some(slot) = det.get_mut(v) {
-                *slot = flag && !moves;
-            }
-        }
-        // The group members left out that follow this component's axes: determined where its
-        // freedoms leave them, here and (as below) a short way off this pose.
-        let frames = left_out.in_component(&lay, vars);
-        if !frames.is_empty() {
-            let floating = matches!(pin, Pin::Floating(_));
-            let (added, still_while_turning) = left_out.settle(
-                &lay,
-                &frames,
-                floating,
-                &carried::Pose { sk, reduced: &reduced, x: lifted.as_deref().unwrap_or(&x) },
-                &col,
-                rest.len(),
-                &mut det,
-            );
-            rank += added;
-            if nearby.is_none() && still_while_turning {
-                nearby = near.determined(sk, &lay, lifted.as_deref().unwrap_or(&x), &j, &rest_det, rest_rank, true);
-            }
-            if let Some(n) = &nearby {
-                left_out.unsettle(&lay, &frames, &carried::Pose { sk, reduced: &n.reduced, x: &n.x }, &col, rest.len(), &mut det);
-            }
-        }
-        #[cfg(test)]
-        {
-            columns(&mut col, vars, vars);
-            let (_, j, _) = local_system(sk, &lay, &sub, &mut x, &col, vars.len());
-            let reduced: Vec<bool> = vars.iter().map(|v| det.get(*v).copied().unwrap_or(false)).collect();
-            assert_dense_agrees(&j, comp_rank, &reduced);
-        }
-        // What the freedoms move a short way off this pose is not determined either.
-        for (v, near) in rest.iter().zip(nearby.iter().flat_map(|n| &n.determined)) {
-            if !near && let Some(slot) = det.get_mut(*v) {
-                *slot = false;
-            }
-        }
     }
     let consts = blocks_of(&mut constant_blocks.iter().copied());
     if !consts.is_empty() {
         let (r, _, owner) = system(sk, &lay, &consts, &mut x, false);
         check(&r, &owner, &consts, &mut failing);
     }
+    let (dof, point_determined, curve_determined, redundant) = if analysis == Analysis::StatusOnly {
+        (0, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let alt_lay = analysis_layout(sk, &lay, &x, &all_blocks, &left_out);
+        let mut redundant: Vec<String> = Vec::new();
+        let (a_lay, mut alt_x, alt_blocks, alt_rc, alt_left_out, alt_comps) = if let Some(al) = alt_lay {
+            let ax = analysis_x(&al, &lay, &x);
+            let (ab, arc) = build_blocks(sk, &al, &on_curve);
+            let (ab, arc, alo) = carried::carry(sk, &al, ab, arc);
+            let (ac, _) = components_of(al.n, &ab);
+            (Some(al), ax, ab, arc, Some(alo), ac)
+        } else {
+            (None, Vec::new(), Vec::new(), Vec::new(), None, Vec::new())
+        };
+        let cur_lay: &Layout = a_lay.as_ref().unwrap_or(&lay);
+        let cur_left_out: &carried::Carried<'_> = alt_left_out.as_ref().unwrap_or(&left_out);
+        let cur_blocks: &[(Block<'_>, Vec<usize>)] = if a_lay.is_some() { &alt_blocks } else { &all_blocks };
+        let cur_rc: &[bool] = if a_lay.is_some() { &alt_rc } else { &reads_constant };
+        let cur_comps: &[(usize, Vec<usize>, Vec<usize>)] = if a_lay.is_some() { &alt_comps } else { &comps };
+        let cur_x: &mut [f64] = if a_lay.is_some() { &mut alt_x } else { &mut x };
+        let mut a_col = if a_lay.is_some() { vec![usize::MAX; cur_lay.n] } else { std::mem::take(&mut col) };
+
+        let mut det = vec![false; cur_lay.n];
+        let mut rank = cur_left_out.settle_constant(cur_lay, &mut det);
+        // The pose the analysis reads: the sketch's own, with the centres of the arcs that lie on
+        // their chord a little off them. The radius of such an arc is at a turning point, where it
+        // does not change, to first order, when the centre moves off the chord: a dimension on it
+        // adds no rank there.
+        let mut lifted = lifted_pose(sk, cur_lay, cur_x);
+        for (ci, (_, vars, bis)) in cur_comps.iter().enumerate() {
+            if oversized(vars) {
+                continue;
+            }
+            let sub: Vec<(Block<'_>, Vec<usize>)> =
+                bis.iter().filter_map(|bi| cur_blocks.get(*bi).map(|(b, v)| (copy_block(b), v.clone()))).collect();
+            if sub.is_empty() {
+                continue;
+            }
+            let r_len = if a_lay.is_some() { system(sk, cur_lay, &sub, cur_x, false).0.len() } else { r_lens.get(ci).copied().unwrap_or(0) };
+            // The rank analysis runs on what `pinned` leaves: see there for why that is exact.
+            let floating = bis.iter().all(|bi| !cur_rc.get(*bi).copied().unwrap_or(true));
+            let pin = match vars.iter().copied().find(|v| cur_lay.is_xy_point_var(*v)) {
+                Some(anchor) if floating => Pin::Floating(anchor),
+                _ => Pin::Anchored,
+            };
+            let pose: &mut [f64] = match lifted.as_mut() {
+                Some(v) => v,
+                None => &mut *cur_x,
+            };
+            let pin_flags = pinned(sk, cur_lay, &sub, vars, &mut *pose, &|_| true, pin);
+            let rest = unpinned(cur_lay, vars, &pin_flags, pin.anchor());
+            columns(&mut a_col, &rest, vars);
+            let reading = blocks_reading(&sub, &rest);
+            let (_, j, _) = local_system(sk, cur_lay, &reading, &mut *pose, &a_col, rest.len());
+            let reduced = Reduced::of(&j, 1e-7);
+            let (rest_det, rest_rank) = if j.rows > 0 { reduced.determined() } else { (vec![false; rest.len()], 0) };
+            let near = Nearby { blocks: &reading, rest: &rest, col: &a_col };
+            let mut nearby = near.determined(sk, cur_lay, lifted.as_deref().unwrap_or(cur_x), &j, &rest_det, rest_rank, false);
+            let comp_rank = pin_flags.iter().filter(|p| **p).count() + rest_rank;
+            rank += comp_rank;
+            // More rows than rank: some constraint may be implied by the others.
+            if analysis == Analysis::Full && r_len > comp_rank && vars.len() <= redundancy::MAX_REDUNDANCY_VARS {
+                let (dependent, _) = redundancy::dependent_blocks(sk, cur_lay, &sub, vars, cur_x, lifted.as_deref_mut(), None);
+                for ((b, _), d) in sub.iter().zip(dependent) {
+                    if d && let Some(c) = redundancy::block_constraint(b).and_then(|ci| sk.constraints.get(ci))
+                        && !redundant.contains(&c.id)
+                    {
+                        redundant.push(c.id.clone());
+                    }
+                }
+            }
+            for (&v, pinned) in vars.iter().zip(&pin_flags) {
+                let flag = match rest.binary_search(&v) {
+                    Ok(k) => rest_det.get(k).copied().unwrap_or(false),
+                    Err(_) => *pinned,
+                };
+                // A floating component's translation moves every point.
+                let moves = matches!(pin, Pin::Floating(_)) && cur_lay.is_point(v);
+                if let Some(slot) = det.get_mut(v) {
+                    *slot = flag && !moves;
+                }
+            }
+            // The group members left out that follow this component's axes: determined where its
+            // freedoms leave them, here and (as below) a short way off this pose.
+            let frames = cur_left_out.in_component(cur_lay, vars);
+            if !frames.is_empty() {
+                let floating = matches!(pin, Pin::Floating(_));
+                let (added, still_while_turning) = cur_left_out.settle(
+                    cur_lay,
+                    &frames,
+                    floating,
+                    &carried::Pose { sk, reduced: &reduced, x: lifted.as_deref().unwrap_or(cur_x) },
+                    &a_col,
+                    rest.len(),
+                    &mut det,
+                );
+                rank += added;
+                if nearby.is_none() && still_while_turning {
+                    nearby = near.determined(sk, cur_lay, lifted.as_deref().unwrap_or(cur_x), &j, &rest_det, rest_rank, true);
+                }
+                if let Some(n) = &nearby {
+                    cur_left_out.unsettle(cur_lay, &frames, &carried::Pose { sk, reduced: &n.reduced, x: &n.x }, &a_col, rest.len(), &mut det);
+                }
+            }
+            #[cfg(test)]
+            {
+                columns(&mut a_col, vars, vars);
+                let (_, j, _) = local_system(sk, cur_lay, &sub, cur_x, &a_col, vars.len());
+                let reduced: Vec<bool> = vars.iter().map(|v| det.get(*v).copied().unwrap_or(false)).collect();
+                assert_dense_agrees(&j, comp_rank, &reduced);
+            }
+            // What the freedoms move a short way off this pose is not determined either.
+            for (v, near) in rest.iter().zip(nearby.iter().flat_map(|n| &n.determined)) {
+                if !near && let Some(slot) = det.get_mut(*v) {
+                    *slot = false;
+                }
+            }
+        }
+        let vdet = |v: Option<usize>| v.is_none_or(|v| det.get(v).copied().unwrap_or(false));
+        let pdet = |p: usize| cur_lay.point_det(p, &det);
+        (
+            cur_lay.n.saturating_sub(rank),
+            (0..sk.points.len()).map(&pdet).collect(),
+            sk.curves
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c.kind.point_ids().into_iter().all(&pdet) && vdet(cur_lay.rvar.get(i).copied().flatten()))
+                .collect(),
+            redundant,
+        )
+    };
     if degenerate {
         max_residual = max_residual.max(1.0);
     }
@@ -5124,7 +5586,7 @@ fn solve_inner(
         for i in 0..positions.len() {
             let root = find(&mut parent, i);
             if let Some(previous) = representatives.get(&root).copied() {
-                let fixed = |p| lay.pvar.get(p).is_some_and(Option::is_none);
+                let fixed = |p| matches!(lay.pvar.get(p), Some(PointVar::None));
                 if fixed(i) && fixed(previous) && positions[i] != positions[previous] {
                     valid = false;
                 }
@@ -5173,7 +5635,7 @@ fn solve_inner(
     let use_x = if status == SolveStatus::Solved { &x } else { &x0 };
     // Write back.
     for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
+        if let Some(v) = lay.point_xy_var(i) {
             p.pos = Vec2::new(use_x.get(v).copied().unwrap_or(p.pos.x), use_x.get(v + 1).copied().unwrap_or(p.pos.y));
         }
     }
@@ -5200,20 +5662,7 @@ fn solve_inner(
             }
         }
     }
-    let vdet = |v: Option<usize>| v.is_none_or(|v| det.get(v).copied().unwrap_or(false));
-    let pdet = |p: usize| match lay.pvar.get(p).copied().flatten() {
-        Some(v) => vdet(Some(v)) && vdet(Some(v + 1)),
-        None => true,
-    };
     refresh_driven_dimensions(sk);
-    let (dof, point_determined, curve_determined) = match analysis {
-        Analysis::Full | Analysis::Freedom => (
-            lay.n.saturating_sub(rank),
-            (0..sk.points.len()).map(pdet).collect(),
-            sk.curves.iter().enumerate().map(|(i, c)| c.kind.point_ids().into_iter().all(pdet) && vdet(lay.rvar.get(i).copied().flatten())).collect(),
-        ),
-        Analysis::StatusOnly => (0, Vec::new(), Vec::new()),
-    };
     SolveReport {
         status,
         dof,
@@ -5234,8 +5683,7 @@ fn solve_inner(
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
 /// Both paths must measure reference dimensions from the pose they publish.
 fn refresh_driven_dimensions(sk: &mut Sketch) {
-    let fixed_lay =
-        Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let fixed_lay = Layout::fixed_for(sk);
     let measured: Vec<Option<f64>> =
         sk.constraints.iter().map(|c| if c.driven { measure(&State { sk, lay: &fixed_lay, x: &[] }, &c.kind) } else { None }).collect();
     for (c, m) in sk.constraints.iter_mut().zip(measured) {
@@ -5291,8 +5739,7 @@ mod continuation_unit_tests {
         let a = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
         let b = sk.add_point(Vec2::new(40.0, 0.0), None).unwrap();
         let c = sk.add_point(Vec2::new(20.0, 1e-6), None).unwrap();
-        let lay =
-            Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+        let lay = Layout::fixed_for(&sk);
         let turn = Orient::Turn([a, b, c]);
         let state =
             |sk: &Sketch| (orientation(&State { sk, lay: &lay, x: &[] }, turn), reference_orientation(&State { sk, lay: &lay, x: &[] }, turn));
@@ -5312,8 +5759,7 @@ mod continuation_unit_tests {
         let q = sk.add_point(Vec2::new(10.0, 5.0), None).unwrap();
         let r = sk.add_point(Vec2::new(0.0, 10.0), None).unwrap();
         let l = sk.add_line(Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), None, None, None).unwrap();
-        let lay =
-            Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+        let lay = Layout::fixed_for(&sk);
         let sign = |sk: &Sketch, o: Orient| orientation(&State { sk, lay: &lay, x: &[] }, o);
         let checks = [Orient::SideX(p, q, 10.0), Orient::SideY(p, q, 5.0), Orient::OfLine(q, l, 10.0), Orient::Turn([p, q, r])];
         let before: Vec<_> = checks.iter().map(|o| sign(&sk, *o)).collect();
@@ -5538,7 +5984,7 @@ mod lift_unit_tests {
         lift_arc_centres(&lay, &mut y, &arcs);
         // The centre is off every chord it lies on.
         for a in &arcs {
-            let v = lay.pvar.get(a.centre).copied().flatten().expect("the centre is a variable");
+            let v = lay.point_xy_var(a.centre).expect("the centre is a variable");
             let moved = Vec2::new(y[v], y[v + 1]);
             let distance = (moved - a.at).dot(a.off).abs();
             let want = LEAVES * a.radius * ARC_LIFT;
@@ -5565,7 +6011,7 @@ mod lift_unit_tests {
         assert_eq!(arcs.len(), 2, "both arcs lie on their chord");
         let mut y = x.clone();
         lift_arc_centres(&lay, &mut y, &arcs);
-        let v = lay.pvar.get(centre).copied().flatten().expect("the centre is a variable");
+        let v = lay.point_xy_var(centre).expect("the centre is a variable");
         let moved = Vec2::new(y[v], y[v + 1]);
         // The centre moved the way the first arc's lift moves it: off the chord, to the side the
         // first arc's material is not on.

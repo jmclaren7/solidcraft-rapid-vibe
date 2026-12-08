@@ -307,11 +307,15 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
         // Construction curves have degrees of freedom too: locating a circle's centre
         // does not constrain its radius. Dimension them just like profile curves.
         for i in 0..nc {
-            let k = match sk.curves.get(i).map(|c| c.kind.clone()) {
-                Some(CurveKind::Circle { r, .. }) => Diameter { c: i, value: 2.0 * r },
-                Some(CurveKind::Arc { .. }) => Radius { c: i, value: sk.radius(i).unwrap_or(1.0) },
-                Some(CurveKind::Line { a, b }) => Length { l: i, value: sk.point(a).zip(sk.point(b)).map(|(x, y)| x.dist(y)).unwrap_or(1.0) },
-                _ => continue,
+            let k = match sk.curves.get(i) {
+                Some(c) if c.infinite => continue,
+                Some(c) => match c.kind.clone() {
+                    CurveKind::Circle { r, .. } => Diameter { c: i, value: 2.0 * r },
+                    CurveKind::Arc { .. } => Radius { c: i, value: sk.radius(i).unwrap_or(1.0) },
+                    CurveKind::Line { a, b } => Length { l: i, value: sk.point(a).zip(sk.point(b)).map(|(x, y)| x.dist(y)).unwrap_or(1.0) },
+                    _ => continue,
+                },
+                None => continue,
             };
             attempt(sk, doc, k, true, &mut dof)?;
         }

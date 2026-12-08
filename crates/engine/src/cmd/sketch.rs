@@ -5142,7 +5142,11 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 // An ellipse's axis is a construction axis, not a free line: its length, the
                 // whole axis, wherever the text is.
                 let ty = if ty == "auto" && sk.is_ellipse_axis(c) { "length" } else { ty.as_str() };
-                match auto_orientation(ty, a, b, text_at) {
+                let orient = auto_orientation(ty, a, b, text_at);
+                if sk.curves.get(c).is_some_and(|cu| cu.infinite) && orient != "angle" {
+                    return Err(bad(cmd, "an infinite line has no length to dimension"));
+                }
+                match orient {
                     "angle" => {
                         let angle = (b - a).angle();
                         (ConstraintKind::LineAngle { l: c, value: angle }, angle)
