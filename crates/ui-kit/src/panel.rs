@@ -836,7 +836,8 @@ impl<'a> Panel<'a> {
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
         let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let footer_height = ctx.data(|d| d.get_temp::<f32>(self.id.with("footer_height"))).unwrap_or(t.form_footer_height).max(t.form_footer_height);
+        let chrome = t.form_header_height + footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
     }
 
@@ -1007,7 +1008,15 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
+            let stacked_height = if top.is_some() {
+                None
+            } else {
+                super::actions::stacked_footer_height_for(ui, self.ok, self.cancel, heading.apply_label, valid, pinned)
+            };
+            let footer_height = if top.is_some() { 0.0 } else { stacked_height.unwrap_or(t.form_footer_height) };
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(self.id.with("footer_height"), footer_height.max(t.form_footer_height));
+            });
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
             let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
@@ -1098,7 +1107,7 @@ impl<'a> Panel<'a> {
             let corners = self.positioned_frame(ui.ctx()).corner_radius;
             // The spinner sits in the footer's own row, at its side inset and on the buttons' centre
             // line, in the slot the status text leaves for it.
-            let action = super::actions::footer_with_left(
+            let action = super::actions::draw_footer(
                 ui,
                 self.ok,
                 self.cancel,
@@ -1111,6 +1120,7 @@ impl<'a> Panel<'a> {
                     nothing_to_apply: pinned && (!valid || state.applying),
                     ..Default::default()
                 },
+                stacked_height,
                 |ui| {
                     if let Some(left) = left {
                         left(ui);
