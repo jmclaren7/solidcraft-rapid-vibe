@@ -4680,6 +4680,103 @@ fn a_thread_through_an_earlier_cross_hole_keeps_its_length() {
     assert!((length - 30.0).abs() < 1e-6, "{length}");
 }
 
+/// #29561: separate coaxial holes with solid material between them do not merge into one span.
+/// A blind 8 mm hole from the bottom (`z = 0..20`) and a blind 8 mm hole from the top (`z = 65..80`)
+/// of a `60 x 60 x 80` mm box keep their own lengths and positions for both cosmetic and modelled
+/// threads, while a cross-hole-split bore on the same axis still merges up to the solid wall.
+#[test]
+fn separate_coaxial_holes_keep_their_own_thread_spans() {
+    let z_span = |t: &solidcraft_doc::ThreadInfo| {
+        let a = (t.axis_point + t.axis * t.start).z;
+        let b = (t.axis_point + t.axis * t.end).z;
+        (a.min(b), a.max(b))
+    };
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 80, "body_name": "Part"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 80], "direction": [0, 0, -1], "diameter": 8, "depth": 15}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 0], "direction": [0, 0, 1], "diameter": 8, "depth": 20}));
+        s
+    };
+
+    // Exact issue repro: cosmetic M8x1.25 on bottom hole without length covers z = 0..20 only.
+    {
+        let mut s = setup();
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8x1.25"}));
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 1);
+        let (z0, z1) = z_span(&st.threads[0]);
+        assert!((z0 - 0.0).abs() < 1e-6 && (z1 - 20.0).abs() < 1e-6, "bottom hole span z = {z0}..{z1}");
+    }
+
+    // Top blind hole without length covers z = 65..80 only; partial length without `from` picks the open mouth.
+    {
+        let mut s = setup();
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 72], "designation": "M8x1.25"}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 14], "designation": "M8x1.25", "extent": "length", "length": 10}));
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 2);
+        let top = z_span(&st.threads[0]);
+        let bot = z_span(&st.threads[1]);
+        assert!((top.0 - 65.0).abs() < 1e-6 && (top.1 - 80.0).abs() < 1e-6, "top hole span z = {top:?}");
+        assert!((bot.0 - 0.0).abs() < 1e-6 && (bot.1 - 10.0).abs() < 1e-6, "bottom partial span z = {bot:?}");
+    }
+
+    // Modelled thread without length on bottom hole cuts only z = 0..20 and leaves z = 25..80 intact.
+    {
+        let mut s = setup();
+        let solid_before = volume_between(&s, "Part", (25.0, 80.0), None);
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8x1.25", "modeled": true}));
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+        let solid_after = volume_between(&s, "Part", (25.0, 80.0), None);
+        assert!((solid_after - solid_before).abs() < 1e-6, "upper solid/hole changed: {solid_before} vs {solid_after}");
+        let bot_after = volume_between(&s, "Part", (0.0, 20.0), None);
+        assert!(bot_after > 0.0);
+    }
+
+    // A bore split by a cross hole joins across the cross hole, but still stops at solid before a second blind hole.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 80, "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 2.1, "height": 31, "operation": "cut", "targets": ["Part"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, -20, 15], "axis": "Y", "radius": 3.675, "height": 40, "operation": "cut", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 55], "radius": 2.1, "height": 26, "operation": "cut", "targets": ["Part"]}));
+        run(&mut s, "solid.thread", json!({"face": [2.1, 0, 5], "designation": "M5"}));
+        run(&mut s, "solid.thread", json!({"face": [2.1, 0, 70], "designation": "M5"}));
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 2);
+        let lower = z_span(&st.threads[0]);
+        let upper = z_span(&st.threads[1]);
+        assert!((lower.0 - 0.0).abs() < 1e-6 && (lower.1 - 30.0).abs() < 1e-6, "cross-holed bore span z = {lower:?}");
+        assert!((upper.0 - 55.0).abs() < 1e-6 && (upper.1 - 80.0).abs() < 1e-6, "separate upper bore span z = {upper:?}");
+    }
+
+    // Coaxial same-diameter hole and boss on one body keep their own spans, and opposite bosses across a plate do not merge.
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Part"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 0], "direction": [0, 0, 1], "diameter": 8, "depth": 10}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20], "radius": 4, "height": 15, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.cylinder", json!({"base": [12, 0, -12], "radius": 4, "height": 12, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.cylinder", json!({"base": [12, 0, 20], "radius": 4, "height": 18, "operation": "join", "targets": ["Part"]}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 5], "designation": "M8x1.25"}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 28], "designation": "M8x1.25"}));
+        run(&mut s, "solid.thread", json!({"face": [16, 0, 28], "designation": "M8x1.25"}));
+        let st = s.model.state();
+        assert_eq!(st.threads.len(), 3);
+        let hole = z_span(&st.threads[0]);
+        let boss = z_span(&st.threads[1]);
+        let top_boss = z_span(&st.threads[2]);
+        assert!((hole.0 - 0.0).abs() < 1e-6 && (hole.1 - 10.0).abs() < 1e-6, "hole span z = {hole:?}");
+        assert!((boss.0 - 20.0).abs() < 1e-6 && (boss.1 - 35.0).abs() < 1e-6, "boss span z = {boss:?}");
+        assert!((top_boss.0 - 20.0).abs() < 1e-6 && (top_boss.1 - 38.0).abs() < 1e-6, "top boss span z = {top_boss:?}");
+    }
+}
+
 fn assert_scale_warning(reply: &Value, s: &Session, scale_id: u64, expected_tokens: &[&str]) -> String {
     let reply_warn = reply["warning"].as_str().unwrap_or_else(|| panic!("expected reply warning, got: {reply}"));
     let result_warn =
