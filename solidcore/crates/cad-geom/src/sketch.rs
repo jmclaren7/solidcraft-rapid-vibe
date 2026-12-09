@@ -383,6 +383,29 @@ pub fn plane_turned_over(p: &Plane) -> Plane {
     }
 }
 
+/// The component of `v` along `normal` (`v · normal`).
+#[must_use]
+pub fn normal_projection(v: Vec2, normal: Vec2) -> f64 {
+    use crate::vec_geom::Vec2Geom as _;
+    v.dot(normal)
+}
+
+/// Unit direction and left-hand normal `(dir, perp(dir))` for the segment `a` → `b`; `None` when
+/// the segment is shorter than [`DIRECTION_EPS`] or non-finite.
+#[must_use]
+pub fn segment_frame(a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+    let dir = unit2(b - a)?;
+    Some((dir, perp(dir)))
+}
+
+/// Whether the segment `a` → `b` has a direction above [`DIRECTION_EPS`] and is parallel to unit
+/// direction `dir` within `cross_tol`.
+#[must_use]
+pub fn segment_parallel_to_dir(dir: Vec2, a: Vec2, b: Vec2, cross_tol: f64) -> bool {
+    use crate::vec_geom::Vec2Geom as _;
+    unit2(b - a).is_some_and(|rdir| dir.cross(rdir).abs() <= cross_tol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +439,34 @@ mod tests {
             plane_to_world(&t, Vec2::new(0.0, 1.0)),
             Vec3::new(0.0, -1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn segment_frame_and_parallel_check_respect_direction_eps() {
+        assert_eq!(
+            segment_frame(Vec2::ZERO, Vec2::new(3.0, 4.0)),
+            Some((Vec2::new(0.6, 0.8), Vec2::new(-0.8, 0.6)))
+        );
+        assert_eq!(segment_frame(Vec2::ZERO, Vec2::new(1e-10, 0.0)), None);
+        let dir = Vec2::new(0.6, 0.8);
+        assert!(segment_parallel_to_dir(
+            dir,
+            Vec2::new(1.0, 2.0),
+            Vec2::new(4.0, 6.0),
+            1e-6
+        ));
+        assert!(!segment_parallel_to_dir(
+            dir,
+            Vec2::ZERO,
+            Vec2::new(1.0, 0.0),
+            1e-6
+        ));
+        assert!(!segment_parallel_to_dir(
+            dir,
+            Vec2::ZERO,
+            Vec2::new(1e-10, 0.0),
+            1e-6
+        ));
+        assert!((normal_projection(Vec2::new(3.0, 4.0), Vec2::new(-0.8, 0.6)) - 0.0).abs() < 1e-12);
     }
 }

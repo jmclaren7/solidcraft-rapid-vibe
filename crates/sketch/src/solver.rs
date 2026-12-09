@@ -1696,7 +1696,7 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
     let point = |p: usize, gradient: Vec2| match s.lay.pvar.get(p).copied().unwrap_or(PointVar::None) {
         PointVar::XY(first) if v == first => gradient.x,
         PointVar::XY(first) if v == first + 1 => gradient.y,
-        PointVar::Normal { v: pv, normal, .. } if v == pv => gradient.dot(normal),
+        PointVar::Normal { v: pv, normal, .. } if v == pv => cad_geom::sketch::normal_projection(gradient, normal),
         _ => 0.0,
     };
     match b {
@@ -1776,7 +1776,7 @@ fn point_on_bspline_gradient(s: &State<'_>, b: &Block<'_>) -> Option<(f64, Vec<(
             add(vx, weight * hit.normal.x);
             add(vx + 1, weight * hit.normal.y);
         }
-        PointVar::Normal { v, normal, .. } => add(v, weight * hit.normal.dot(normal)),
+        PointVar::Normal { v, normal, .. } => add(v, weight * cad_geom::sketch::normal_projection(hit.normal, normal)),
         PointVar::None => {}
     };
     add_point(*p, 1.0);
@@ -5142,8 +5142,7 @@ fn analysis_layout(sk: &Sketch, lay: &Layout, x: &[f64], blocks: &[(Block<'_>, V
         if !(pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite()) {
             continue;
         }
-        let Some(dir) = (pb - pa).normalized() else { continue };
-        let normal = dir.perp();
+        let Some((dir, normal)) = cad_geom::sketch::segment_frame(pa, pb) else { continue };
         let line_horiz = has_horizontal.get(ci).copied().unwrap_or(false) && dir.y.abs() <= 1e-6;
         let line_vert = has_vertical.get(ci).copied().unwrap_or(false) && dir.x.abs() <= 1e-6;
 
@@ -5162,7 +5161,7 @@ fn analysis_layout(sk: &Sketch, lay: &Layout, x: &[f64], blocks: &[(Block<'_>, V
                     && matches!(
                         sk.curves.get(ref_l).map(|cu| &cu.kind),
                         Some(CurveKind::Line { a: ra, b: rb })
-                            if (state.p(*rb) - state.p(*ra)).normalized().is_some_and(|rdir| dir.cross(rdir).abs() <= 1e-6)
+                            if cad_geom::sketch::segment_parallel_to_dir(dir, state.p(*ra), state.p(*rb), 1e-6)
                     )
             });
             if !pld_ok {
