@@ -1153,107 +1153,78 @@ fn an_inch_design_built_from_bare_numbers_replays_from_its_script() {
     assert_eq!(boxes(&mut u), built, "replayed after a mm design's units:\n{script:#}");
 }
 
-/// #28744: `timeline.add` captures persistent face and edge names when the feature omits them
-/// (such as hand-written steps or `timeline.inspect` definitions), so added features follow
-/// parameter changes just like command-created features, while keeping explicit names and
-/// recording failing features without rejecting `timeline.add`.
+/// #28744: a shell or fillet added with `timeline.add` from a recorded or `timeline.inspect`
+/// definition (which omits `face_names`/`edge_names`/`edge_refs`) captures the picked faces'
+/// and edges' persistent names from the model at the marker, so parameter changes that move
+/// those faces or edges rebuild cleanly, matching `solid.shell` and `solid.fillet`. Explicit
+/// `face_names` in a recorded step are preserved verbatim.
 #[test]
-fn timeline_add_captures_missing_face_and_edge_names_and_follows_parameter_changes() {
-    // 1. Exact #28744 repro: hand-written shell added with `timeline.add`, then height grows.
-    let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30"}));
-    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
-    let added = run(
-        &mut s,
+fn timeline_add_captures_persistent_face_and_edge_picks_when_omitted() {
+    // 1. Exact #28744 repro: hand-written shell added via timeline.add survives height change.
+    let mut added = Session::default();
+    run(&mut added, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut added, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    let r = run(
+        &mut added,
         "timeline.add",
         json!({"feature": {"type": "shell", "name": "Shell", "body": "B", "faces": [[12.375, 1.333, 30]], "thickness": "2"}}),
     );
-    assert!(added["error"].is_null(), "{added}");
-    assert!((volume(&mut s) - 22112.0).abs() < 1e-4, "initial shell volume");
-    run(&mut s, "parameters.change", json!({"name": "h", "expression": "33"}));
-    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "Shell"}));
-    assert!(inspected["error"].is_null(), "shell should rebuild at h=33: {inspected}");
-    assert!((volume(&mut s) - 23624.0).abs() < 1e-4, "rebuilt shell volume at h=33: {}", volume(&mut s));
+    assert!(r["error"].is_null(), "{r}");
+    run(&mut added, "parameters.change", json!({"name": "h", "expression": "33"}));
+    let info = run(&mut added, "timeline.inspect", json!({"feature": "Shell"}));
+    assert!(info["error"].is_null(), "shell should follow moved top face: {info}");
+    assert!((volume(&mut added) - 23624.0).abs() < 1e-3, "expected 23624 mm³, got {}", volume(&mut added));
 
-    // 2. Features created via `solid.*`, inspected with `timeline.inspect` (which omits
-    // non-editable `face_names`, `edge_names`, and `edge_refs`), and re-added via `timeline.add`
-    // keep following parameter changes across Shell, Fillet, and Chamfer.
-    for (kind, cmd, params, new_h, want_vol) in [
-        ("shell", "solid.shell", json!({"faces": [[12.375, 1.333, 30]], "thickness": 2, "body": "B", "name": "Op"}), "33", 23624.0),
-        (
-            "fillet",
-            "solid.fillet",
-            json!({"edges": [[40, 0, 30]], "radius": 2, "body": "B", "name": "Op"}),
-            "40",
-            160_000.0 - 80.0 * (4.0 - std::f64::consts::PI),
-        ),
-        ("chamfer", "solid.chamfer", json!({"edges": [[40, 50, 30]], "distance": 3, "body": "B", "name": "Op"}), "40", 160_000.0 - 360.0),
-    ] {
-        let mut src = Session::default();
-        run(&mut src, "parameters.add", json!({"name": "h", "expression": "30"}));
-        run(&mut src, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
-        run(&mut src, cmd, params);
-        let inspect_def = run(&mut src, "timeline.inspect", json!({"feature": "Op"}));
-        assert!(inspect_def["definition"].get("face_names").is_none(), "{kind} inspect omits face_names");
-        assert!(inspect_def["definition"].get("edge_names").is_none(), "{kind} inspect omits edge_names");
+    // 2. Round-trip via `timeline.inspect` -> `timeline.add` for both Shell (face) and Fillet (edge).
+    let mut orig = Session::default();
+    run(&mut orig, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut orig, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    run(&mut orig, "solid.shell", json!({"faces": [[12.375, 1.333, 30]], "thickness": 2, "body": "B", "name": "Shell"}));
+    run(&mut orig, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1, "body": "B", "name": "Round"}));
+    let shell_def = run(&mut orig, "timeline.inspect", json!({"feature": "Shell"}));
+    let round_def = run(&mut orig, "timeline.inspect", json!({"feature": "Round"}));
 
-        let mut dst = Session::default();
-        run(&mut dst, "parameters.add", json!({"name": "h", "expression": "30"}));
-        run(&mut dst, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
-        let readded = run(&mut dst, "timeline.add", json!({"feature": inspect_def}));
-        assert!(readded["error"].is_null(), "{kind} readded: {readded}");
-        run(&mut dst, "parameters.change", json!({"name": "h", "expression": new_h}));
-        let after = run(&mut dst, "timeline.inspect", json!({"feature": "Op"}));
-        assert!(after["error"].is_null(), "{kind} after h={new_h}: {after}");
-        let v = volume(&mut dst);
-        assert!((v - want_vol).abs() < 1e-3, "{kind} volume got {v}, want {want_vol}");
-    }
+    let mut copy = Session::default();
+    run(&mut copy, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut copy, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    let r1 = run(&mut copy, "timeline.add", json!({"feature": shell_def}));
+    assert!(r1["error"].is_null(), "{r1}");
+    let r2 = run(&mut copy, "timeline.add", json!({"feature": round_def}));
+    assert!(r2["error"].is_null(), "{r2}");
 
-    // 3. Adding at a rolled-back timeline marker captures names against the state at the marker.
-    let mut rolled = Session::default();
-    run(&mut rolled, "parameters.add", json!({"name": "h", "expression": "30"}));
-    run(&mut rolled, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
-    run(&mut rolled, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Extra"}));
-    run(&mut rolled, "timeline.rollback", json!({"position": 1}));
-    let rolled_add = run(
-        &mut rolled,
-        "timeline.add",
-        json!({"feature": {"type": "shell", "name": "Shell", "body": "B", "faces": [[12.375, 1.333, 30]], "thickness": "2"}}),
-    );
-    assert!(rolled_add["error"].is_null(), "{rolled_add}");
-    run(&mut rolled, "timeline.rollback", json!({"position": 3}));
-    run(&mut rolled, "parameters.change", json!({"name": "h", "expression": "33"}));
-    assert!((volume(&mut rolled) - 24624.0).abs() < 1e-4, "rolled-back shell + extra: {}", volume(&mut rolled));
+    run(&mut orig, "parameters.change", json!({"name": "h", "expression": "33"}));
+    run(&mut copy, "parameters.change", json!({"name": "h", "expression": "33"}));
+    assert!(run(&mut copy, "timeline.inspect", json!({"feature": "Shell"}))["error"].is_null());
+    assert!(run(&mut copy, "timeline.inspect", json!({"feature": "Round"}))["error"].is_null());
+    same(&mut orig, &mut copy);
 
-    // 4. Resolution failures do not reject `timeline.add`; the error is returned on `AddResult`.
-    let bad_shell = run(
-        &mut s,
+    // 3. Explicit `face_names` in a recorded step (e.g., `[""]` from a legacy script) are kept verbatim.
+    let mut legacy = Session::default();
+    run(&mut legacy, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "B"}));
+    let r3 = run(
+        &mut legacy,
         "timeline.add",
-        json!({"feature": {"type": "shell", "name": "BadShell", "body": "B", "faces": [[999, 999, 999]], "thickness": "2"}}),
+        json!({"feature": {"type": "shell", "name": "Shell", "body": "B", "faces": [[12.375, 1.333, 30]], "face_names": [""], "thickness": "2"}}),
     );
-    assert!(bad_shell["error"].is_string(), "bad pick error in reply: {bad_shell}");
-    let bad_tf = run(
-        &mut s,
-        "timeline.add",
-        json!({"feature": {"type": "transform_face", "name": "BadTf", "body": "Missing", "face": [0, 0, 0], "translate": ["1", "0", "0"], "rotate_axis": [0, 0, 1]}}),
-    );
-    assert!(bad_tf["error"].is_string(), "missing body error in reply: {bad_tf}");
+    assert!(r3["error"].is_null(), "{r3}");
+    let id = r3["feature"].as_u64().unwrap();
+    assert_eq!(legacy.doc.feature(id).unwrap().face_names, vec![String::new()]);
 
-    // 5. Explicit `face_names` / `edge_names` given to `timeline.add` are preserved untouched.
-    let mut keep = Session::default();
-    run(&mut keep, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "B"}));
-    let kept_face = run(
-        &mut keep,
+    // 4. Explicit `edge_names` with omitted `edge_refs` must not recapture current body bounds,
+    //    so a named edge whose recorded pick point sits outside the resized box still resolves.
+    let mut named_edge = Session::default();
+    run(&mut named_edge, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "B"}));
+    run(&mut named_edge, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1, "body": "B", "name": "Round"}));
+    let edge_name = named_edge.doc.find_feature("Round").unwrap().edge_names[0].clone();
+
+    let mut shorter = Session::default();
+    run(&mut shorter, "solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "B"}));
+    let r4 = run(
+        &mut shorter,
         "timeline.add",
-        json!({"feature": {"type": "shell", "name": "KeepFace", "body": "B", "faces": [[10, 10, 20]], "thickness": "2", "face_names": ["CustomFace"]}}),
+        json!({"feature": {"type": "fillet", "name": "Round", "body": "B", "edges": [[40, 0, 30]], "edge_names": [edge_name], "radius": "1"}}),
     );
-    let fid = kept_face["feature"].as_u64().unwrap();
-    assert_eq!(keep.doc.feature(fid).unwrap().face_names, vec!["CustomFace"]);
-    let kept_edge = run(
-        &mut keep,
-        "timeline.add",
-        json!({"feature": {"type": "fillet", "name": "KeepEdge", "body": "B", "edges": [[10, 0, 20]], "radius": "1", "edge_names": ["CustomEdge"]}}),
-    );
-    let eid = kept_edge["feature"].as_u64().unwrap();
-    assert_eq!(keep.doc.feature(eid).unwrap().edge_names, vec!["CustomEdge"]);
+    assert!(r4["error"].is_null(), "explicit edge_names with omitted edge_refs must resolve on resized box: {r4}");
+    let round_id = r4["feature"].as_u64().unwrap();
+    assert!(shorter.doc.feature(round_id).unwrap().edge_refs.is_empty());
 }

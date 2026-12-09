@@ -17,9 +17,9 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 ## Upstream Sync State
 
-- **Last synced upstream commit:** `e73866e26c6aaaa7bc4f1f26bdd104d3e2a02707` (`Merge #27684: Kernel layer: geom's knot splits, span search, tensor point, fill solves and interpolation come from cad-nurbs`)
-- **Last synced date:** 2026-12-06
-- **Sync method:** Fast-forward baseline catch-up (+5,134 commits from `e5d8528d1d`)
+- **Last synced upstream commit:** `f83ff97644bf289c3ba528a03b7b541eb57eb850` (`Merge #29133: Edit feature: keep the profile when a sketch pattern has grown (#29098)`)
+- **Last synced date:** 2026-12-08
+- **Sync method:** Merge sync `upstream/main` into `main` (+3,552 upstream commits from `e73866e26c`)
 
 ## Harvested Upstream PRs
 
@@ -27,22 +27,23 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Upstream PR | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|
-| _None yet_ | — | — | — | — | Baseline synced to upstream `e73866e26c` |
+| _None yet_ | — | — | — | — | Synced to upstream `f83ff97644` |
 
 ## Addressed Issues (Fork & Upstream)
 
 | Source | Issue | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|---|
-| upstream | [tangency-labs/solidcraft#28843](https://github.com/tangency-labs/solidcraft/issues/28843) | Sketch: infinite line requires length dimension | #8 | open | 2026-12-08 | Model unconstrained defining endpoints of infinite lines as 1D normal-only variables during post-solve freedom/rank/redundancy/determined analysis (`PointVar::Normal`, `analysis_layout`), skip `Length` on infinite lines in `sketch.auto_constrain`, refuse single-line length/H/V dimensions on infinite lines in `sketch.dimension`, and add regression tests in `degenerate_line_tests.rs` and `sketch_infinite_tests.rs` |
-| upstream | [tangency-labs/solidcraft#28744](https://github.com/tangency-labs/solidcraft/issues/28744) | timeline.add: a shell added from its recorded definition keeps its face pick as a fixed point ("no face at" after a parameter change), while solid.shell's follows the face | #7 | open | 2026-12-08 | Resolve missing persistent `face_names`, `edge_names`, and `edge_refs` in `timeline.add` via shared `features` helpers (`edge_refs_and_names`, `emboss_face_names`, `hole_face_names_for`, `face_point_names`) when omitted, preserving explicit names and recording failing features without rejecting `timeline.add`; regression tests in `script_tests.rs` |
-| upstream | [tangency-labs/solidcraft#28326](https://github.com/tangency-labs/solidcraft/issues/28326) | Mirror inside a placed component: the origin YZ plane shown while picking is not the plane the mirror uses, so the copy lands far away | #4 | merged | 2026-12-07 | Map viewport origin plane picks via `shown_origin_plane` in `Kind::Mirror`, preserve custom/datum/component-origin planes across `for_feature` / `apply_commands`, evaluate `Session::mirror_meets` in world coordinates, and keep ownership/frames for `combine: true` pieces in `eval.rs`; regression tests in `preselect_tests.rs` and `patterns_tests.rs` |
-| upstream | [tangency-labs/solidcraft#28085](https://github.com/tangency-labs/solidcraft/issues/28085) | Sketch: a point on an arc and a line draws a stray dashed line to the arc's end | #3 | merged | 2026-12-07 | Check arc sweep in `Sketch::virtual_corner_polylines` / `virtual_corners` so points on arcs emit no extension, and sample extensions past arc ends along the circle; regression tests in `virtual_corner_tests.rs` and `sketch_corner_tests.rs` |
+| upstream | [tangency-labs/solidcraft#28843](https://github.com/tangency-labs/solidcraft/issues/28843) | Sketch: infinite line requires length dimension | #8 | merged | 2026-12-08 | Model unconstrained defining endpoints of infinite lines as 1D normal-only variables during post-solve freedom/rank/redundancy/determined analysis (`PointVar::Normal`, `analysis_layout`), skip `Length` on infinite lines in `sketch.auto_constrain`, refuse single-line length/H/V dimensions on infinite lines in `sketch.dimension`, and add regression tests in `degenerate_line_tests.rs` and `sketch_infinite_tests.rs`; merged into `main` |
+| upstream | [tangency-labs/solidcraft#28744](https://github.com/tangency-labs/solidcraft/issues/28744) | timeline.add: a shell added from its recorded definition keeps its face pick as a fixed point ("no face at" after a parameter change), while solid.shell's follows the face | #7 | superseded-by-upstream | 2026-12-08 | Fork PR #7 merged into `main`, then superseded by upstream `#28766` (`c8fd6466b6`, `capture_pick_names` in `script.rs` & `script_tests.rs`) |
+| upstream | [tangency-labs/solidcraft#28326](https://github.com/tangency-labs/solidcraft/issues/28326) | Mirror inside a placed component: the origin YZ plane shown while picking is not the plane the mirror uses, so the copy lands far away | #4 | superseded-by-upstream | 2026-12-08 | Fork PR #4 merged into `main`, then superseded by upstream `#28415` (`8394a9811a` for `shown_origin_plane_for`, `mirror_meets`, and `preselect_tests.rs` / `patterns_tests.rs`); retained `eval.rs` `store_combined` placed-combine ownership/frame fix & regression test |
+| upstream | [tangency-labs/solidcraft#28085](https://github.com/tangency-labs/solidcraft/issues/28085) | Sketch: a point on an arc and a line draws a stray dashed line to the arc's end | #3 | superseded-by-upstream | 2026-12-08 | Fork PR #3 merged into `main`, then superseded by upstream `910d11b4dd` / `2590a5bf94` (`virtual_corners` + `arc_extension` + polyline joining in `view.rs`); adapted `sketch_corner_tests.rs` and kept `degenerate_and_extreme_arc_virtual_corners_do_not_panic_or_emit_nonfinite` in `virtual_corner_tests.rs` |
 | upstream | [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928) | Chamfer: a chamfer whose stored edge names no longer resolve now takes 7.7 s instead of 0.3 s to fail (62 edges, likely since #26875) | #1 | merged | 2026-12-07 | Cached blend edge name lookups (`BlendEdgeCache`, `successor_edge_filtered`, `blend_edges_by_name`, dialog refill); merged into `main` |
 
 ## Recent Automation Runs
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-08 — Upstream Sync:** Merged `upstream/main` `e73866e26c` -> `f83ff97644` (+3,552 commits); resolved conflicts in favour of upstream's merged `#28085` (`model.rs`, `view.rs`, `virtual_corner_tests.rs`), `#28415` (`#28326` in `features.rs`, `patterns_tests.rs`, `dialogs.rs`, `preselect_tests.rs`), and `#28766` (`#28744` in `script.rs`, `script_tests.rs`) while retaining fork `#27928` (`#1`), `#28843` (`#8`), `eval.rs` placed-combine ownership (`#4`), and `fork-x2w-ci.yml` cached `solidcore/upstream` `TestFiles` prep.
 - **2026-12-08 — Issue Builder (`#28843`):** Selected upstream issue [tangency-labs/solidcraft#28843](https://github.com/tangency-labs/solidcraft/issues/28843), implemented normal-only analysis variables (`PointVar::Normal`, `analysis_layout`) in `crates/sketch/src/solver.rs` so unconstrained along-line motion of infinite line endpoints adds no DOF, updated `sketch.auto_constrain` and `sketch.dimension`, added unit and engine regression tests, and opened PR #8.
 - **2026-12-08 — Issue Builder (`#28744`):** Selected upstream issue [tangency-labs/solidcraft#28744](https://github.com/tangency-labs/solidcraft/issues/28744), updated `timeline.add` (`cmd/script.rs`) to capture missing persistent `face_names`, `edge_names`, and `edge_refs` using shared helpers from `cmd/features.rs`, added regression tests in `cmd/script_tests.rs`, and opened PR #7.
 - **2026-12-07 — Workflow cleanup:** Audited all 25 workflows in `.github/workflows/`, disabled the 16 still-active upstream workflows in GitHub Actions (leaving only `Fork CI (x2w)` enabled), cancelled 17 stuck queued runs, and documented the permanent workflow hygiene policy in `FORK_STATUS.md`.

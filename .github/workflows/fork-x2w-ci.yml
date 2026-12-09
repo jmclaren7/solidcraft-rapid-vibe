@@ -133,6 +133,33 @@ jobs:
           set -euo pipefail
           git fetch origin main
 
+      - name: Prepare solidcore upstream TestFiles (cached)
+        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        run: |
+          set -euo pipefail
+          if [ ! -f solidcore/scripts/upstream-pin.env ]; then
+            echo "No solidcore/scripts/upstream-pin.env; skipping."
+            exit 0
+          fi
+          while IFS='=' read -r k v; do
+            case "$k" in
+              UPSTREAM_REPO|UPSTREAM_VERSION|UPSTREAM_COMMIT) export "$k=$v" ;;
+            esac
+          done < solidcore/scripts/upstream-pin.env
+          CACHE_REPO="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-usd-brep.git")"
+          if [ ! -d "${CACHE_REPO}" ]; then
+            git init --bare "${CACHE_REPO}"
+            git -C "${CACHE_REPO}" remote add origin "${UPSTREAM_REPO}"
+          fi
+          if ! git -C "${CACHE_REPO}" cat-file -e "${UPSTREAM_COMMIT}^{commit}" 2>/dev/null; then
+            git -C "${CACHE_REPO}" fetch --depth 1 origin "${UPSTREAM_COMMIT}" \
+              || git -C "${CACHE_REPO}" fetch origin
+          fi
+          rm -rf solidcore/upstream
+          mkdir -p solidcore/upstream
+          git -C "${CACHE_REPO}" archive "${UPSTREAM_COMMIT}" | tar -x -C solidcore/upstream
+          echo "Populated solidcore/upstream at ${UPSTREAM_COMMIT}"
+
       - name: Run check mode
         if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
         env:

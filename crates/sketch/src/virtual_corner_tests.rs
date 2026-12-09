@@ -2,7 +2,7 @@
 
 use crate::{Constraint, ConstraintKind, CurveKind, Sketch};
 use cad_values::Vec2;
-use solidcraft_geom::Vec2Geom;
+use solidcraft_geom::prelude::*;
 
 fn point(sk: &mut Sketch, x: f64, y: f64) -> usize {
     sk.add_point(Vec2::new(x, y), None).unwrap()
@@ -105,89 +105,44 @@ fn oversized_reference_input_is_refused_without_scanning_or_mutating_it() {
 }
 
 #[test]
-fn point_on_arc_and_line_draws_no_arc_extension() {
+fn a_corner_on_an_arc_itself_draws_no_extension_to_its_end() {
+    // A slot end projected as an arc from (0, -6) round through (6, 0) to (0, 6), and a point on
+    // it and on a line across it: a straight dash ran from the point to the arc's top end.
     let mut sk = Sketch::new();
-    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(0., -6.), Vec2::new(0., 6.), [None, None, None], None).unwrap();
-    let center_line = sk.add_line(Vec2::new(-20., 0.), Vec2::new(10., 0.), None, None, None).unwrap();
-    let tip = point(&mut sk, 6., 0.);
-    on(&mut sk, tip, arc);
-    on(&mut sk, tip, center_line);
-    assert_eq!(sk.virtual_corner_polylines(), vec![(tip, vec![])]);
-    assert_eq!(sk.virtual_corners(), vec![(tip, vec![])]);
-
-    // A point near the arc's end (within float rounding) on the arc and past a short line's end
-    // gets only the line extension, never an extension across the arc.
-    let near_end = point(&mut sk, 6. * (-std::f64::consts::FRAC_PI_2 + 1e-13).cos(), 6. * (-std::f64::consts::FRAC_PI_2 + 1e-13).sin());
-    let short_line = sk.add_line(Vec2::new(-10., -6.), Vec2::new(-3., -6.), None, None, None).unwrap();
-    on(&mut sk, near_end, arc);
-    on(&mut sk, near_end, short_line);
-    assert_eq!(sk.virtual_corner_polylines(), vec![(tip, vec![]), (near_end, vec![vec![sk.point(near_end).unwrap(), Vec2::new(-3., -6.)]])]);
-
-    // A point on a full-circle arc and a >180° arc gets no arc extension either.
-    let mut sk = Sketch::new();
-    let full = sk.add_arc(Vec2::ZERO, Vec2::new(5., 0.), Vec2::new(5., 0.), [None, None, None], None).unwrap();
-    let wide = sk.add_arc(Vec2::ZERO, Vec2::new(10., 0.), Vec2::new(0., -10.), [None, None, None], None).unwrap();
-    let cut = sk.add_line(Vec2::new(-12., 0.), Vec2::new(12., 0.), None, None, None).unwrap();
-    let p_full = point(&mut sk, -5., 0.);
-    let p_wide = point(&mut sk, -10., 0.);
-    on(&mut sk, p_full, full);
-    on(&mut sk, p_full, cut);
-    on(&mut sk, p_wide, wide);
-    on(&mut sk, p_wide, cut);
-    assert_eq!(sk.virtual_corner_polylines(), vec![(p_full, vec![]), (p_wide, vec![])]);
+    let p = point(&mut sk, 6., 0.);
+    let arc = sk.add_arc(Vec2::new(0., 0.), Vec2::new(0., -6.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(8., 0.), Vec2::new(-10., 0.), None, None, None).unwrap();
+    on(&mut sk, p, line);
+    on(&mut sk, p, arc);
+    assert_eq!(sk.virtual_corners(), vec![(p, vec![])]);
 }
 
 #[test]
-fn corner_past_arc_end_extends_round_the_arc_circle() {
-    // Corner past the arc's end (`pb`) at (0, 10) on a radius-10 arc ending at (8, 6).
+fn a_corner_past_an_arcs_end_extends_it_round_the_arc_circle() {
+    // A quarter arc from (6, 0) to (0, 6) and a corner 30 degrees past its end, at 120 degrees.
     let mut sk = Sketch::new();
-    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(10., 0.), Vec2::new(8., 6.), [None, None, None], None).unwrap();
-    let line = sk.add_line(Vec2::new(-10., 10.), Vec2::new(-2., 10.), None, None, None).unwrap();
-    let p = point(&mut sk, 0., 10.);
+    let corner = Vec2::new(-3., 27f64.sqrt());
+    let p = point(&mut sk, corner.x, corner.y);
+    let arc = sk.add_arc(Vec2::new(0., 0.), Vec2::new(6., 0.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(-3., 10.), Vec2::new(-3., 8.), None, None, None).unwrap();
     on(&mut sk, p, arc);
     on(&mut sk, p, line);
-
-    let vcs = sk.virtual_corner_polylines();
-    assert_eq!(vcs.len(), 1);
-    assert_eq!(vcs[0].0, p);
-    assert_eq!(vcs[0].1.len(), 2);
-    let arc_ext = &vcs[0].1[0];
-    assert!(arc_ext.len() >= 3, "arc extension should follow the circle rather than a chord: {arc_ext:?}");
-    assert_eq!(arc_ext.first().copied(), Some(Vec2::new(0., 10.)));
-    assert_eq!(arc_ext.last().copied(), Some(Vec2::new(8., 6.)));
-    assert!(arc_ext.iter().all(|q| (q.dist(Vec2::ZERO) - 10.0).abs() < 1e-9), "{arc_ext:?}");
-    assert!(arc_ext.iter().all(|q| q.x >= -1e-9 && q.y >= 6.0 - 1e-9), "{arc_ext:?}");
-    assert_eq!(vcs[0].1[1], vec![Vec2::new(0., 10.), Vec2::new(-2., 10.)]);
-
-    // Corner before the arc's start (`pa`) at (10, 0) on an arc starting at (8, 6).
-    let mut sk = Sketch::new();
-    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(8., 6.), Vec2::new(-10., 0.), [None, None, None], None).unwrap();
-    let line = sk.add_line(Vec2::new(10., -5.), Vec2::new(10., -2.), None, None, None).unwrap();
-    let p = point(&mut sk, 10., 0.);
-    on(&mut sk, p, arc);
-    on(&mut sk, p, line);
-    let vcs = sk.virtual_corner_polylines();
-    let arc_ext = &vcs[0].1[0];
-    assert!(arc_ext.len() >= 3, "{arc_ext:?}");
-    assert_eq!(arc_ext.first().copied(), Some(Vec2::new(10., 0.)));
-    assert_eq!(arc_ext.last().copied(), Some(Vec2::new(8., 6.)));
-    assert!(arc_ext.iter().all(|q| (q.dist(Vec2::ZERO) - 10.0).abs() < 1e-9 && q.x >= -1e-9 && q.y >= -1e-9), "{arc_ext:?}");
-
-    // Corner in the 90° opening of a 270° arc: extends round the circle to the nearer end.
-    let mut sk = Sketch::new();
-    let wide = sk.add_arc(Vec2::ZERO, Vec2::new(10., 0.), Vec2::new(0., -10.), [None, None, None], None).unwrap();
-    let ang = -std::f64::consts::FRAC_PI_3;
-    let tip = Vec2::new(10. * ang.cos(), 10. * ang.sin());
-    let line = sk.add_line(Vec2::new(0., tip.y), Vec2::new(2., tip.y), None, None, None).unwrap();
-    let p = point(&mut sk, tip.x, tip.y);
-    on(&mut sk, p, wide);
-    on(&mut sk, p, line);
-    let vcs = sk.virtual_corner_polylines();
-    let arc_ext = &vcs[0].1[0];
-    assert!(arc_ext.len() >= 3, "{arc_ext:?}");
-    assert_eq!(arc_ext.first().copied(), Some(tip));
-    assert_eq!(arc_ext.last().copied(), Some(Vec2::new(0., -10.)));
-    assert!(arc_ext.iter().all(|q| (q.dist(Vec2::ZERO) - 10.0).abs() < 1e-9 && q.x >= -1e-9 && q.y <= 1e-9), "{arc_ext:?}");
+    let corners = sk.virtual_corners();
+    assert_eq!(corners.len(), 1);
+    let (i, ext) = &corners[0];
+    assert_eq!(*i, p);
+    // In constraint order: the arc's extension round in 5 degree pieces, then the line's.
+    assert_eq!(ext.len(), 7);
+    assert_eq!(ext[6], (corner, Vec2::new(-3., 8.)));
+    let round = &ext[..6];
+    assert_eq!(round[0].0, corner);
+    assert!(round.last().unwrap().1.dist(Vec2::new(0., 6.)) < 1e-9);
+    for pair in round.windows(2) {
+        assert_eq!(pair[0].1, pair[1].0, "the pieces join");
+    }
+    for (a, b) in round {
+        assert!((a.dist(Vec2::new(0., 0.)) - 6.).abs() < 1e-9 && (b.dist(Vec2::new(0., 0.)) - 6.).abs() < 1e-9, "on the circle");
+    }
 }
 
 #[test]
@@ -219,11 +174,6 @@ fn degenerate_and_extreme_arc_virtual_corners_do_not_panic_or_emit_nonfinite() {
     on(&mut sk, p_huge, huge_arc);
     on(&mut sk, p_huge, line);
 
-    for (_, ext) in sk.virtual_corner_polylines() {
-        for poly in ext {
-            assert!(poly.iter().all(|q| q.is_finite()), "{poly:?}");
-        }
-    }
     for (_, segs) in sk.virtual_corners() {
         for (a, b) in segs {
             assert!(a.is_finite() && b.is_finite(), "{a:?} {b:?}");

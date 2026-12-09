@@ -159,46 +159,45 @@ fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
-/// `mirror_meets` evaluates both placed bodies and planes (explicit world planes, active
-/// component origin planes, datums, and faces) in world coordinates without mutating the design.
+/// #28326: `mirror_meets` compares each placed body at its actual world placement against the
+/// mirror plane in world coordinates, even when the active component or a nested child component
+/// has been moved.
 #[test]
-fn a_mirror_meets_placed_component_bodies_and_planes_in_world_coordinates() {
+fn mirror_meets_checks_placed_body_against_world_mirror_plane() {
     let mut s = Session::default();
-    let created = run(&mut s, "component.create", json!({"name": "Comp", "activate": true}));
-    let occ = vec![created["occurrence"].as_u64().expect("occurrence")];
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Part"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, 0, 0], "body_name": "Span"}));
-    run(&mut s, "occurrence.ground", json!({"occurrence": "Comp:1", "grounded": false}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "Comp:1", "translate": [100, 0, 0]}));
-
-    let before = s.doc.to_json();
-    let bodies_before = s.model.state().bodies.len();
-    // Active Comp at x=100: explicit world YZ (x=0) meets neither Part [120,130] nor Span [95,105].
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Leg"}));
+    // Move Frame so Leg sits at world x in [95, 105] while its local bounds still straddle x = 0.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [100, 0, 0]}));
     let world_yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": world_yz})).unwrap(), Some(false));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Span"], "plane": world_yz})).unwrap(), Some(false));
-    // Active Comp's own "YZ" (world x=100) meets Span [95,105], not Part [120,130].
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Span"], "plane": "YZ"})).unwrap(), Some(true));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": "YZ"})).unwrap(), Some(false));
-    // Face pick in world space resolves into world coordinates too.
-    for fixed in [false, true] {
-        assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": {"face": [130, 5, 5], "fixed": fixed}})).unwrap(), Some(true));
-        assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": {"face": [105, 5, 5], "fixed": fixed}})).unwrap(), Some(false));
-    }
-    assert_eq!(s.doc.to_json(), before);
-    assert_eq!(s.model.state().bodies.len(), bodies_before);
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "world YZ at x = 0 does not meet Leg at world x in [95, 105]"
+    );
+    let world_touch = json!({"origin": [95, 0, 0], "normal": [1, 0, 0]});
+    assert_eq!(s.mirror_meets(&json!({"bodies": ["Leg"], "plane": world_touch})).unwrap(), Some(true), "world x = 95 touches Leg's left face");
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Leg"], "plane": "YZ"})).unwrap(),
+        Some(true),
+        "Frame's own local YZ (world x = 100) cuts through Leg"
+    );
 
-    // From root, Comp's datum plane hits world x=100 while root "YZ" hits world x=0.
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    let comp_yz = crate::origins::key(&occ, "YZ");
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Span"], "plane": comp_yz})).unwrap(), Some(true));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": comp_yz})).unwrap(), Some(false));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Span"], "plane": "YZ"})).unwrap(), Some(false));
-
-    // Rotate Comp +90 deg around Y about [100,0,0]: Part (world x in [120,130]) moves to world x in [100,110].
-    run(&mut s, "occurrence.move", json!({"occurrence": "Comp:1", "origin": [100, 0, 0], "axis": [0, 1, 0], "angle": "90 deg"}));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}})).unwrap(), Some(true));
-    assert_eq!(s.mirror_meets(&json!({"bodies": ["Part"], "plane": {"origin": [125, 0, 0], "normal": [1, 0, 0]}})).unwrap(), Some(false));
+    // Nested moved child inside Frame:1: local x in [-5, 5], moved +50 -> world x in [145, 155].
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [95, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Foot"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Sub:1", "translate": [50, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Frame"}));
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": world_yz})).unwrap(),
+        Some(false),
+        "nested moved child at world x in [145, 155] is apart from world YZ"
+    );
+    assert_eq!(
+        s.mirror_meets(&json!({"bodies": ["Foot"], "plane": {"origin": [145, 0, 0], "normal": [1, 0, 0]}})).unwrap(),
+        Some(true),
+        "nested moved child meets world x = 145"
+    );
 }
 
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
@@ -1231,6 +1230,12 @@ fn component_pattern_follows_its_count_parameter() {
     run(&mut s, "parameters.change", json!({"name": "n", "expression": "4"}));
     assert_eq!(names(&s).len(), 4, "{:?}", names(&s));
     assert!(s.doc.occurrences.iter().any(|o| o.id == first_copy), "survivor keeps its id after grow again");
+
+    // #22942: the pattern is still a feature that follows its count after save and reload.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(names(&reopened), names(&s));
+    run(&mut reopened, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(names(&reopened), ["Unit:1", "Unit:2", "Unit:3"], "{:?}", names(&reopened));
 }
 
 #[test]
@@ -4943,6 +4948,32 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
     assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
+}
+
+/// #27509: a Hole feature with several spots, one over a bore whose wall cannot take the thread,
+/// says how many of its holes are left unthreaded, not that the whole feature is.
+#[test]
+fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+    // The right half is a step only 3 mm thick.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 12], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
+    for (id, p) in [("a", [10, 15]), ("b", [30, 15])] {
+        run(&mut s, "sketch.point", json!({"point": p, "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    // A bore through the 12 mm part and one through the 3 mm step.
+    run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's does not.
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Tapped"}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
+    assert!(!r.to_string().contains("the hole is not threaded"), "{r}");
 }
 
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.
