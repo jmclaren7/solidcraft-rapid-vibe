@@ -2867,7 +2867,8 @@ fn coincident_selection_keeps_an_included_off_plane_corner_in_3d_space() {
 #[test]
 fn coincident_selection_constrains_3d_line_to_included_other_sketch_point_in_3d() {
     let mut s = Session::default();
-    let sk1 = sketch_3d_on_xy(&mut s);
+    let sk1 = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Other"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     let p1 = run(&mut s, "sketch.point3d", json!({"point": [15, 25, 12]}))["point"].as_str().unwrap().to_string();
     run(&mut s, "sketch.finish", json!({}));
 

@@ -1149,7 +1149,7 @@ fn coincident_tool_constrains_3d_line_and_endpoint_to_included_corner_in_3d() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("parameters.add", json!({"name": "height", "expression": "10 mm"})).unwrap();
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": "height"})).unwrap();
-    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["feature"].as_u64().unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
     let line = h.app.run("sketch.line3d", json!({"points": [[55, 0, 5], [65, 0, 5]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
     let seg = h.app.run("sketch.line3d", json!({"points": [[55, 25, 0], [65, 25, 0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
@@ -1157,8 +1157,8 @@ fn coincident_tool_constrains_3d_line_and_endpoint_to_included_corner_in_3d() {
     let corner =
         h.app.session.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).expect("included corner wire");
 
-    h.app.cam.distance = 150.0;
     h.step(&json!({"camera": {"yaw": 0.6, "pitch": 0.5}})).unwrap();
+    h.app.cam.distance = 180.0;
     h.settle();
 
     // Pick 3D line first, then click the included corner -> stays in 3D without creating a Project link.
@@ -1202,15 +1202,15 @@ fn coincident_tool_constrains_3d_line_and_endpoint_to_included_corner_in_3d() {
 fn preselection_constrains_and_dimensions_included_3d_point_in_3d() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
-    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["feature"].as_u64().unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
     let line = h.app.run("sketch.line3d", json!({"points": [[55, 0, 5], [65, 0, 5]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
     h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap();
     let corner =
         h.app.session.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).expect("included corner wire");
 
-    h.app.cam.distance = 150.0;
     h.step(&json!({"camera": {"yaw": 0.6, "pitch": 0.5}})).unwrap();
+    h.app.cam.distance = 180.0;
     h.settle();
 
     // Idle select 3D line + included 3D point, then trigger Coincident.
