@@ -2821,3 +2821,62 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
+
+#[test]
+fn coincident_selection_keeps_an_included_off_plane_corner_in_3d_space() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": "h"}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let inc = run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]}));
+    let corner = s.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).unwrap_or_else(|| panic!("{inc}"));
+    let corner_wire = stored_wire(&s, sketch, &corner);
+    assert!(corner_wire.fit.is_empty());
+    assert_eq!(corner_wire.pts.len(), 1);
+    near(corner_wire.pts[0], Vec3::new(40.0, 20.0, 10.0));
+
+    // Whole 3D line + included 3D point via selection -> line passes through the 3D corner, not XY.
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 10], [20, 0, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    s.selection =
+        vec![crate::Sel::SketchCurve { id: line.clone(), sketch: Some(sketch) }, crate::Sel::SketchPoint { id: format!("{sketch}:{corner}:0") }];
+    let params = crate::cmd::sketch_selection::coincident(&s).expect("3d line + included 3D point selection");
+    assert_eq!(params, json!({"a": line, "b": corner}));
+    run(&mut s, "sketch.constraint.coincident", params);
+    let p = Vec3::new(40.0, 20.0, 10.0);
+    let a = fit(&s, &line, 0);
+    let b = fit(&s, &line, 1);
+    let ab = b - a;
+    let t = (p - a).dot(ab) / ab.dot(ab);
+    assert!((a + ab * t - p).length() < 1e-6, "line should pass through 3D corner: {a:?}..{b:?}");
+    let proj = Vec3::new(40.0, 20.0, 0.0);
+    let tp = (proj - a).dot(ab) / ab.dot(ab);
+    assert!((a + ab * tp - proj).length() > 5.0, "line must not snap to XY projection: {a:?}..{b:?}");
+
+    // Drawn 3D line endpoint + included 3D point via selection -> endpoint moves to the 3D corner and tracks `h`.
+    let seg = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    s.selection = vec![crate::Sel::SketchPoint { id: format!("{sketch}:{seg}:1") }, crate::Sel::SketchPoint { id: format!("{sketch}:{corner}:0") }];
+    let ep_params = crate::cmd::sketch_selection::coincident(&s).expect("3d endpoint + included 3D point selection");
+    assert_eq!(ep_params, json!({"a": format!("{seg}.1"), "b": corner}));
+    run(&mut s, "sketch.constraint.coincident", ep_params);
+    near(fit(&s, &seg, 1), Vec3::new(40.0, 20.0, 10.0));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
+    near(solved_fit(&s, sketch, &seg, 1), Vec3::new(40.0, 20.0, 25.0));
+}
+
+#[test]
+fn coincident_selection_constrains_3d_line_to_included_other_sketch_point_in_3d() {
+    let mut s = Session::default();
+    let sk1 = sketch_3d_on_xy(&mut s);
+    let p1 = run(&mut s, "sketch.point3d", json!({"point": [15, 25, 12]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let sk2 = sketch_3d_on_xy(&mut s);
+    let inc = run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": sk1, "point": p1}]}));
+    let inc_id = s.doc.sketch(sk2).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).unwrap_or_else(|| panic!("{inc}"));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    s.selection = vec![crate::Sel::SketchPoint { id: format!("{sk2}:{line}:1") }, crate::Sel::SketchPoint { id: format!("{sk2}:{inc_id}:0") }];
+    let params = crate::cmd::sketch_selection::coincident(&s).expect("endpoint + included sketch point selection");
+    run(&mut s, "sketch.constraint.coincident", params);
+    near(fit(&s, &line, 1), Vec3::new(15.0, 25.0, 12.0));
+}

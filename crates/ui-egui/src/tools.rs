@@ -641,7 +641,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             // Another sketch's point is not one of this sketch's, whatever its id: it is
             // projected here when nothing of this sketch is picked (#25579).
             let active = app.session.active_sketch;
-            let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } if Some(*sketch) != active);
+            let foreign = |h: &Hit| matches!(h, Hit::SketchPoint { sketch, .. } | Hit::SketchPoint3d { sketch, .. } if Some(*sketch) != active);
             let foreign_point = hits.iter().find(|h| foreign(h)).cloned();
             hits.retain(|h| !foreign(h));
             // The curve under that point is the other sketch's too: its id would be read here.
@@ -650,7 +650,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
             }
             let entity = if app.ui.project_link_tools {
-                active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
+                active_entity(app, tool.cmd, &hits).map(|(id, _)| id).or_else(|| {
                     hits.iter().find_map(|h| match h {
                         Hit::Axis { name } => axis_pick(app, &tool, name),
                         _ => None,
@@ -660,6 +660,7 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 // Keep main's hit order unless the enhanced projection workflow is enabled.
                 hits.iter().find_map(|h| match h {
                     Hit::SketchPoint { id, .. } | Hit::SketchCurve { id, .. } => Some(id.clone()),
+                    Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) == active && takes_3d_point(tool.cmd) => wire_point_pick(app, *sketch, id),
                     Hit::Axis { name } => axis_pick(app, &tool, name),
                     _ => None,
                 })
@@ -761,6 +762,9 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                 .or_else(|| {
                     hits.iter().find_map(|h| match h {
                         Hit::SketchPoint { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => Some((id.clone(), false, true)),
+                        Hit::SketchPoint3d { sketch, id, .. } if Some(*sketch) == app.session.active_sketch => {
+                            wire_point_pick(app, *sketch, id).map(|p| (p, false, true))
+                        }
                         Hit::SketchCurve { sketch, id, straight, .. } if Some(*sketch) == app.session.active_sketch => {
                             Some((id.clone(), true, *straight))
                         }
@@ -1129,15 +1133,73 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
     sketch.and_then(|sk| sk.curve_index(id).and_then(|ci| sk.shape(ci))).is_some_and(|sh| matches!(sh, solidcraft_engine::sketch::Shape::Line { .. }))
 }
 
-/// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+/// Whether `cmd` accepts a 3D wire point operand (an included 3D point or a drawn 3D wire node).
+pub(crate) fn takes_3d_point(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.fix" | "sketch.dimension")
+}
+
+/// Canonical operand for a picked 3D wire point (`"<wire>:<index>"`): `"<wire>"` for 1-point
+/// wires (included or drawn) and `"<wire>.<index>"` for multi-point drawn wires.
+pub(crate) fn wire_point_pick_in(sketch: &solidcraft_engine::sketch::Sketch, id: &str) -> Option<String> {
+    let (wire_id, index_str) = id.rsplit_once(':')?;
+    let w = sketch.wires.get(sketch.wire_index(wire_id)?)?;
+    if w.fit.len() == 1 || (w.fit.is_empty() && w.pts.len() == 1) {
+        (index_str == "0").then(|| wire_id.to_string())
+    } else {
+        let index = index_str.parse::<usize>().ok().filter(|i| *i < w.fit.len())?;
+        Some(format!("{wire_id}.{index}"))
+    }
+}
+
+fn wire_point_pick(app: &SolveApp, sketch: u64, id: &str) -> Option<String> {
+    let state = crate::open_meshing::session_world(&app.session);
+    wire_point_pick_in(&state.sketch(sketch)?.sketch, id)
+}
+
+fn selected_point_for(
+    active: Option<u64>,
+    sketch_of: &dyn Fn(u64) -> Option<&solidcraft_engine::sketch::Sketch>,
+    id: &str,
+    takes_external: bool,
+    takes_wire_point: bool,
+) -> Option<String> {
+    if let Some((prefix, rest)) = id.split_once(':')
+        && let Ok(sid) = prefix.parse::<u64>()
+    {
+        let sk = sketch_of(sid)?;
+        if Some(sid) == active {
+            if let Some(op) = wire_point_pick_in(sk, rest) {
+                return takes_wire_point.then_some(op);
+            }
+            return sk.resolve_point(rest).is_some().then(|| rest.to_string());
+        }
+        if !takes_external {
+            return None;
+        }
+        let point = rest.rsplit_once(':').map_or(rest, |(wire, _)| wire);
+        return Some(json!({"sketch": sid, "point": point}).to_string());
+    }
+    Some(id.to_string())
+}
+
+/// Whether the constraint or tool `cmd` takes a drawn 3D line as an operand: the wire solver
+/// relates one to another line (`relation_3d`) for Parallel and Perpendicular, holds a point on it
+/// for Coincident, and measures it in Dimension.
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident" | "sketch.dimension")
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
-    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
-        return takes_drawn_3d_line(cmd);
+    if let Some(sk) = sketch.filter(|sk| sk.wire_index(id).is_some()) {
+        return if sk.is_drawn_line(id) {
+            takes_drawn_3d_line(cmd)
+        } else if sk.is_line_operand(id) {
+            matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
+        } else if sk.is_curve_operand(id) {
+            cmd == "sketch.constraint.coincident"
+        } else {
+            false
+        };
     }
     match cmd {
         "sketch.constraint.horizontal"
@@ -1223,7 +1285,9 @@ pub(crate) fn seed_constraint_preselection(app: &SolveApp, tool: &mut Tool) -> b
             {
                 Some(json!({"sketch": s, "curve": id}).to_string())
             }
-            SketchPoint { id } if takes_points => Some(id.clone()),
+            SketchPoint { id } if takes_points => {
+                selected_point_for(active, &|sid| state.sketch(sid).map(|ss| &ss.sketch), id, takes_external_points, takes_3d_point(tool.cmd))
+            }
             // A line's middle is Coincident's point: the line it meets goes with `{midpoint}` (#26244).
             SketchMidpoint { id } if tool.cmd == "sketch.constraint.coincident" && is_line_curve(sketch, id) => {
                 Some(json!({"midpoint": id}).to_string())
@@ -1258,12 +1322,13 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
     if !(1..=2).contains(&selection.len()) {
         return false;
     }
+    let state = crate::open_meshing::session_world(&app.session);
     let active = app.session.active_sketch;
     let mut picks = Vec::with_capacity(selection.len());
     for sel in selection {
         let Some(id) = (match sel {
             SketchCurve { id, sketch: s } if s.is_none_or(|sid| Some(sid) == active) => Some(id.clone()),
-            SketchPoint { id } => Some(id.clone()),
+            SketchPoint { id } => selected_point_for(active, &|sid| state.sketch(sid).map(|ss| &ss.sketch), id, false, true),
             Axis { name } => sketch_axis_of(app, name).map(str::to_string),
             _ => None,
         }) else {
@@ -1407,10 +1472,11 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
 
 /// The active sketch's point (`false`) or curve (`true`) under the cursor. Other sketches'
 /// entities are not this sketch's: they are projected first ([`project_pick`]).
-fn active_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
+fn active_entity(app: &SolveApp, cmd: &str, hits: &[Hit]) -> Option<(String, bool)> {
     let active = app.session.active_sketch?;
     hits.iter().find_map(|h| match h {
         Hit::SketchPoint { sketch, id, .. } if *sketch == active => Some((id.clone(), false)),
+        Hit::SketchPoint3d { sketch, id, .. } if *sketch == active && takes_3d_point(cmd) => wire_point_pick(app, *sketch, id).map(|p| (p, false)),
         Hit::SketchCurve { sketch, id, .. } if *sketch == active => Some((id.clone(), true)),
         _ => None,
     })
@@ -1426,6 +1492,7 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::Edge { body, mid, .. } => Some((json!({"edge": [mid.x, mid.y, mid.z], "body": body}), "edge")),
         Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "curve": id}), "curve")),
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
+        Hit::SketchPoint3d { .. } => crate::sketch_tools::model_ref(app, h).map(|r| (r, "vertex")),
         _ => None,
     })?;
     let v = app.run("sketch.project", json!({"refs": [r]})).ok()?;
@@ -1482,7 +1549,9 @@ fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
         "sketch.constraint.tangent" => true,
         _ => return hits,
     };
-    hits.into_iter().filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. }))).collect()
+    hits.into_iter()
+        .filter(|h| !matches!(h, Hit::Vertex { .. }) && (points || !matches!(h, Hit::SketchPoint { .. } | Hit::SketchPoint3d { .. })))
+        .collect()
 }
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.

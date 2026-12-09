@@ -1358,3 +1358,30 @@ fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
         dense_ms / sparse_ms.max(1e-9),
     );
 }
+
+#[test]
+fn a_drawn_3d_line_constrains_to_an_included_3d_point() {
+    let mut sk = Sketch::new();
+    let corner = included(&mut sk, &[v(10.0, 20.0, 30.0)], None);
+    assert_eq!(sk.point_operand(&corner), Some(WirePoint { wire: corner.clone(), index: 0 }));
+    assert_eq!(sk.point_operand(&format!("{corner}.start")), Some(WirePoint { wire: corner.clone(), index: 0 }));
+    assert_eq!(sk.point_operand(&format!("{corner}.0")), Some(WirePoint { wire: corner.clone(), index: 0 }));
+    assert_eq!(sk.point_operand(&format!("{corner}.1")), None);
+
+    let line_id = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let pt = sk.point_operand(&corner).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::PointOnLine { p: pt.clone(), line: line_id.clone() }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    let p0 = at(&sk, &format!("{line_id}.start"));
+    let p1 = at(&sk, &format!("{line_id}.end"));
+    let dir = (p1 - p0).normalized().unwrap();
+    let dist_to_corner = (v(10.0, 20.0, 30.0) - p0).cross(dir).len();
+    assert!(dist_to_corner < 1e-7, "line must pass through the 3D corner, dist={dist_to_corner}");
+
+    // And an endpoint made coincident with the included 3D point lands directly on it in 3D space.
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: sk.wire_point(&format!("{line_id}.1")).unwrap(), b: pt }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert!(close(at(&sk, &format!("{line_id}.end")), v(10.0, 20.0, 30.0)));
+}

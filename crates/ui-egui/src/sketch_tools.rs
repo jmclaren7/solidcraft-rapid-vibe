@@ -2363,7 +2363,11 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
             || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            || (t.cmd == "sketch.constraint.coincident" && ss.sketch.is_curve_operand(id))
+            || (t.cmd == "sketch.dimension"
+                && ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)).is_some_and(|w| w.link.is_none() && w.arc.is_some()))
             || ss.sketch.resolve_point(id).is_some()
+            || (crate::tools::takes_3d_point(t.cmd) && ss.sketch.point_operand(id).is_some())
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
             || id.starts_with('{')
@@ -2729,8 +2733,24 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         if let Some(ci) = ss.sketch.curve_index(id) {
             crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
         } else if let Some(w) = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)) {
-            let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
-            crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            if w.pts.len() == 1 || w.fit.len() == 1 {
+                if let Some(sp) = w.fit.first().or_else(|| w.pts.first()).and_then(|p| proj.to_screen(*p)) {
+                    crate::tools::highlight_point(painter, sp);
+                }
+            } else {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
+        } else if let Some(wp) = ss.sketch.point_operand(id) {
+            if let Some(sp) = ss
+                .sketch
+                .wire_index(&wp.wire)
+                .and_then(|wi| ss.sketch.wires.get(wi))
+                .and_then(|w| w.fit.get(wp.index).or_else(|| w.pts.get(wp.index)))
+                .and_then(|p| proj.to_screen(*p))
+            {
+                crate::tools::highlight_point(painter, sp);
+            }
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
         }

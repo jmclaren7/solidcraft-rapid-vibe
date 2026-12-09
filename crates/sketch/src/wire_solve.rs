@@ -903,10 +903,11 @@ impl Sketch {
             return Some(WirePoint { wire: r.to_string(), index: 0 });
         }
         let (id, role) = r.rsplit_once('.')?;
-        self.linked_wire(id)?;
+        let w = self.linked_wire(id)?;
         let index = match role {
-            "start" => 0,
+            "start" | "0" => 0,
             "end" => 1,
+            "1" if w.pts.len() > 1 => 1,
             _ => return None,
         };
         Some(WirePoint { wire: id.to_string(), index })

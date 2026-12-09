@@ -2348,8 +2348,14 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
                 }
             }
             Sel::SketchPoint { id } => {
-                picked.push(id.clone());
-                points.push(id.clone());
+                let norm = id.split_once(':').and_then(|(prefix, rest)| prefix.parse::<u64>().ok().map(|s| (s, rest))).map_or_else(
+                    || Some(id.clone()),
+                    |(s, rest)| (s == sid).then(|| crate::tools::wire_point_pick_in(&ss.sketch, rest).unwrap_or_else(|| rest.to_string())),
+                );
+                if let Some(norm) = norm {
+                    picked.push(norm.clone());
+                    points.push(norm);
+                }
             }
             _ => {}
         }

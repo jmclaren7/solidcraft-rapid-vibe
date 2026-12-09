@@ -1111,10 +1111,11 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
 fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // The pick is put straight into the running tool, so the per-frame stale-pick filter
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
-    // Parallel and Perpendicular keep it.
+    // while Parallel, Perpendicular and Coincident keep it.
     for (cmd, kept) in [
         ("sketch.constraint.tangent", false),
-        ("sketch.constraint.coincident", false),
+        ("sketch.constraint.concentric", false),
+        ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
     ] {
@@ -1141,4 +1142,93 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
+}
+
+#[test]
+fn coincident_tool_constrains_3d_line_and_endpoint_to_included_corner_in_3d() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "height", "expression": "10 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": "height"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points": [[55, 0, 5], [65, 0, 5]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let seg = h.app.run("sketch.line3d", json!({"points": [[55, 25, 0], [65, 25, 0]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap();
+    let corner =
+        h.app.session.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).expect("included corner wire");
+
+    h.app.cam.distance = 150.0;
+    h.step(&json!({"camera": {"yaw": 0.6, "pitch": 0.5}})).unwrap();
+    h.settle();
+
+    // Pick 3D line first, then click the included corner -> stays in 3D without creating a Project link.
+    h.step(&json!({"start": "sketch.constraint.coincident"})).unwrap();
+    h.step(&json!({"click": {"world": [60, 0, 5]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]));
+    h.step(&json!({"click": {"world": [40, 20, 10]}})).unwrap();
+
+    let sk = h.app.session.doc.sketch(sketch).unwrap();
+    assert_eq!(
+        sk.links.iter().filter(|l| l.kind == solidcraft_engine::sketch::LinkKind::Project).count(),
+        0,
+        "must not project the cube corner onto XY"
+    );
+    let lw = sk.wires.iter().find(|w| w.id == line).unwrap();
+    let (a, b) = (lw.fit[0], lw.fit[1]);
+    let ab = b - a;
+    let p = cad_values::Vec3::new(40.0, 20.0, 10.0);
+    let t = (p - a).dot(ab) / ab.dot(ab);
+    assert!((a + ab * t - p).length() < 1e-5, "3D line should pass through (40,20,10): {a:?}..{b:?}");
+    let proj_xy = cad_values::Vec3::new(40.0, 20.0, 0.0);
+    let tp = (proj_xy - a).dot(ab) / ab.dot(ab);
+    assert!((a + ab * tp - proj_xy).length() > 5.0, "3D line must not pass through XY projection: {a:?}..{b:?}");
+
+    // Pick the included corner first, then click the 3D line's endpoint -> snaps in 3D and tracks height.
+    h.step(&json!({"click": {"world": [40, 20, 10]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![corner.clone()]));
+    h.step(&json!({"click": {"world": [65, 25, 0]}})).unwrap();
+    let seg_wire = h.app.session.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.id == seg).unwrap();
+    assert!((seg_wire.fit[1] - p).length() < 1e-5, "3D line endpoint at {:?}, want {p:?}", seg_wire.fit[1]);
+
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("parameters.change", json!({"name": "height", "expression": "25 mm"})).unwrap();
+    let solved = h.app.session.world_state().unwrap();
+    let sw = solved.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == seg).unwrap();
+    let moved = cad_values::Vec3::new(40.0, 20.0, 25.0);
+    assert!((sw.fit[1] - moved).length() < 1e-5, "3D line endpoint at {:?}, want {moved:?}", sw.fit[1]);
+}
+
+#[test]
+fn preselection_constrains_and_dimensions_included_3d_point_in_3d() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points": [[55, 0, 5], [65, 0, 5]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.include_3d", json!({"refs": [{"vertex": [40, 20, 10], "body": "Body1"}]})).unwrap();
+    let corner =
+        h.app.session.doc.sketch(sketch).unwrap().wires.iter().find(|w| w.link.is_some()).map(|w| w.id.clone()).expect("included corner wire");
+
+    h.app.cam.distance = 150.0;
+    h.step(&json!({"camera": {"yaw": 0.6, "pitch": 0.5}})).unwrap();
+    h.settle();
+
+    // Idle select 3D line + included 3D point, then trigger Coincident.
+    h.step(&json!({"click": {"world": [60, 0, 5]}})).unwrap();
+    h.step(&json!({"click": {"world": [40, 20, 10]}, "shift": true})).unwrap();
+    h.step(&json!({"start": "sketch.constraint.coincident"})).unwrap();
+    let sk = h.app.session.doc.sketch(sketch).unwrap();
+    assert_eq!(sk.links.iter().filter(|l| l.kind == solidcraft_engine::sketch::LinkKind::Project).count(), 0);
+    let lw = sk.wires.iter().find(|w| w.id == line).unwrap();
+    let (a, b) = (lw.fit[0], lw.fit[1]);
+    let ab = b - a;
+    let p = cad_values::Vec3::new(40.0, 20.0, 10.0);
+    let t = (p - a).dot(ab) / ab.dot(ab);
+    assert!((a + ab * t - p).length() < 1e-5, "3D line should pass through (40,20,10): {a:?}..{b:?}");
+
+    // Single-preselection seed with Dimension keeps the included 3D point rather than dropping it.
+    h.step(&json!({"click": {"world": [40, 20, 10]}})).unwrap();
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![corner]));
 }
