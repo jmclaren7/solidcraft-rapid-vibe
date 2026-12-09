@@ -2589,7 +2589,9 @@ pub(crate) fn document_replaced(app: &mut SolveApp) {
 pub(crate) fn sync_sketch_aside(app: &mut SolveApp) -> Vec<u64> {
     let session = app.session.uid;
     let active_sketch = app.session.active_sketch;
+    let active_sheet_sketch = app.session.active_sheet_sketch.is_some();
     let picking_plane = app.picking_sketch_plane();
+    let active_picker = picking(app);
     let mut resumed = Vec::new();
     let mut park_picker_for: Option<u64> = None;
     let mut resume_picker: Option<(u64, usize)> = None;
@@ -2604,12 +2606,14 @@ pub(crate) fn sync_sketch_aside(app: &mut SolveApp) -> Vec<u64> {
         if dialog.opened_in_sketch.is_some() && active_sketch != dialog.opened_in_sketch {
             dialog.opened_in_sketch = None;
         }
-        if should_step_aside_for_sketch(app, dialog) {
+        let step_aside =
+            (picking_plane && !dialog.opened_picking_plane) || (active_sketch.is_some() && dialog.opened_in_sketch.is_none()) || active_sheet_sketch;
+        if step_aside {
             if !dialog.aside_for_sketch {
                 dialog.aside_for_sketch = true;
                 dialog.aside_doc_id = Some(app.session.document_id.clone());
             }
-            if picking(app) == Some(dialog.id) {
+            if active_picker == Some(dialog.id) {
                 park_picker_for = Some(dialog.id);
             }
         } else if dialog.aside_for_sketch {

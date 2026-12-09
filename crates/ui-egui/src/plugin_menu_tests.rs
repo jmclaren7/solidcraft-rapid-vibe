@@ -354,7 +354,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let mut output = None;
     for _ in 0..3 {
         output = Some(form_frame(&h.ctx, |ui| {
-            show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
+            show_dialog(&mut h.app, ui.ctx(), &mut dialog, true, false);
         }));
     }
     let output = output.unwrap();
@@ -371,7 +371,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     poll(&mut h.app);
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true, false);
     });
     assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
     let id = dialog.id;
@@ -379,7 +379,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     run_dialog(&mut h.app, id).unwrap();
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true, false);
     });
     assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
 }
@@ -438,7 +438,7 @@ fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
         let mut output = None;
         for _ in 0..2 {
             output = Some(form_frame(&h.ctx, |ui| {
-                show_dialog(&mut h.app, ui.ctx(), dialog, true);
+                show_dialog(&mut h.app, ui.ctx(), dialog, true, false);
             }));
         }
         output.unwrap()
