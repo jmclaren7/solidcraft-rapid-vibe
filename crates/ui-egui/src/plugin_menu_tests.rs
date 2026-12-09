@@ -3162,7 +3162,7 @@ fn pick_top_face(h: &mut crate::scenario::Harness) {
     h.step(&json!({"click": {"world": [10.0, 10.0, 10.0]}})).unwrap();
     h.frames(2);
     let current = picks(h);
-    assert_eq!(current.len(), 2);
+    assert_eq!(current.len(), 1);
     assert_eq!(current[0].len(), 1, "top face picked: {current:?}");
     assert!(matches!(current[0][0], Sel::Face { .. }), "expected face pick: {current:?}");
 }
@@ -3271,7 +3271,7 @@ fn sketch_edit_keeps_valid_face_pick_and_clears_invalidated_face_pick() {
     h.frames(2);
     assert!(h.app.plugin_menu.dialog().unwrap().aside_for_sketch);
     assert!(crate::scenario::handle_at("plugin_dialog:run").is_none());
-    h.app.run("sketch.circle.center", json!({"center": [40, 40], "radius": 2})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40, 40], [45, 40]]})).unwrap();
     h.app.finish_sketch();
     h.frames(2);
     assert!(!h.app.plugin_menu.dialog().unwrap().aside_for_sketch);
