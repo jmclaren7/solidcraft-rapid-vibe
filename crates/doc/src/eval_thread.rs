@@ -344,8 +344,10 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
-    // piece is the same thread. A tapped hole lists its wall's pieces itself (#13505).
-    let joined = if ask.tapped { None } else { pieces_span(&mb.body, &cyl) };
+    // piece is the same thread. Separate holes with solid between them, or coaxial shaft segments
+    // across a gap, do not merge (#29561). A tapped hole lists its wall's pieces itself (#13505).
+    let at_pick = (p - cyl.axis_point).dot(cyl.axis);
+    let joined = if ask.tapped { None } else { pieces_span(&mb.body, &cyl, at_pick) };
     let cyl = match joined {
         Some((start, end)) => kernel::CylinderFace { start, end, ..cyl },
         None => cyl,
@@ -703,10 +705,16 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     })
 }
 
-/// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder, when it
-/// has more than one (a bore a cross hole cut into pieces); `None` for a single face. Each
-/// piece's extent is read from its exact outline and mapped onto `cyl`'s axis by the kernel.
-fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
+/// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder and side
+/// that belongs to the same bore (or contiguous shaft) as the picked face, when more than one face
+/// lies on that cylinder and side; `None` for a single face.
+///
+/// Overlapping or touching pieces merge unconditionally (seam halves, slots leaving part of the
+/// circumference). Disjoint bore pieces (`cyl.internal`) join across an axial gap only when no solid
+/// material blocks the bore inside the cylinder across that gap (e.g. a cross hole, #23507, vs
+/// separate holes with solid between them, #29561); disjoint shaft pieces do not merge across a
+/// full axial gap.
+fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace, at_pick: f64) -> Option<(f64, f64)> {
     use kernel::services::face_pair::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return None;
@@ -717,23 +725,96 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
     let q = solidcraft_feature_sheet_metal::Query::of(body);
-    let (mut count, mut lo, mut hi) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
     for f in 0..body.face_count() {
         let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
         if !kernel::same_surface(&picked, &s, tol * 100.0, &region) {
             continue;
         }
-        // The piece's extent along its own axis, from its outline in its own chart.
-        let chart = crate::sheet_surface_convert::cylinder_chart(body, &q, f, tol)?;
+        // The piece's extent along its own axis, from its outline in its own chart, and its side.
+        let (chart, inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
+        if inward != !cyl.internal {
+            continue;
+        }
         let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
+        for pt in chart.outer.polyline(tol) {
+            (a, b) = (a.min(pt.x), b.max(pt.x));
+        }
+        if !(a.is_finite() && b.is_finite() && a < b) {
+            continue;
         }
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
         let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
-        (count, lo, hi) = (count + 1, lo.min(x0), hi.max(x1));
+        let (x0, x1) = (x0.min(x1), x0.max(x1));
+        if x0 < x1 {
+            intervals.push((x0, x1));
+        }
     }
-    (count > 1 && lo < hi).then_some((lo, hi))
+    if intervals.len() <= 1 {
+        return None;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let merge_tol = (tol * 10.0).max(2e-5);
+    let mut spans: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (x0, x1) in intervals {
+        if let Some(last) = spans.last_mut()
+            && x0 <= last.1 + merge_tol
+        {
+            last.1 = last.1.max(x1);
+        } else {
+            spans.push((x0, x1));
+        }
+    }
+    if spans.len() == 1 {
+        let (lo, hi) = *spans.first()?;
+        return (lo < hi).then_some((lo, hi));
+    }
+    let picked_idx = picked_span_index(&spans, cyl, at_pick)?;
+    let (mut lo, mut hi) = *spans.get(picked_idx)?;
+    let gap_joins = |g0: f64, g1: f64| -> bool {
+        if !cyl.internal {
+            return false;
+        }
+        let gap = g1 - g0;
+        let z_pad = (gap * 0.05).max(tol * 10.0).min(gap * 0.25);
+        let r_pad = (cyl.radius * 1e-3).max(tol * 10.0).min(cyl.radius * 0.25);
+        let (a0, a1, r_out) = (g0 + z_pad, g1 - z_pad, cyl.radius - r_pad);
+        if !(a1 > a0 + 2e-6 && r_out > 0.0) {
+            return false;
+        }
+        matches!(kernel::material_in_ring(body, cyl, 0.0, r_out, (a0, a1)), Ok(false))
+    };
+    for i in (1..=picked_idx).rev() {
+        let Some(&(prev_lo, prev_hi)) = spans.get(i - 1) else { break };
+        if !gap_joins(prev_hi, lo) {
+            break;
+        }
+        lo = prev_lo;
+    }
+    for i in picked_idx + 1..spans.len() {
+        let Some(&(next_lo, next_hi)) = spans.get(i) else { break };
+        if !gap_joins(hi, next_lo) {
+            break;
+        }
+        hi = next_hi;
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+fn picked_span_index(spans: &[(f64, f64)], cyl: &kernel::CylinderFace, at_pick: f64) -> Option<usize> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (i, &(u, v)) in spans.iter().enumerate() {
+        let overlap = (v.min(cyl.end) - u.max(cyl.start)).max(0.0);
+        let dist = (u - at_pick).max(at_pick - v).max(0.0);
+        let better = match best {
+            None => true,
+            Some((_, best_ov, best_dist)) => overlap > best_ov + 1e-9 || ((overlap - best_ov).abs() <= 1e-9 && dist < best_dist),
+        };
+        if better {
+            best = Some((i, overlap, dist));
+        }
+    }
+    best.map(|(i, _, _)| i)
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -2189,5 +2270,55 @@ mod tests {
         }
         let tr = crate::thread_forms::groove("Tr20x4", true).unwrap();
         assert!((tr.root_r - 10.25).abs() < 1e-6 && (10.0 - (tr.root_r - tr.crest_r) - 7.75).abs() < 1e-6, "{tr:?}");
+    }
+
+    /// Separate coaxial holes with solid between them, or a hole coaxial with a same-diameter boss,
+    /// keep their own spans, while pieces of one bore split by a cross hole still merge up to solid (#29561).
+    #[test]
+    fn separate_coaxial_holes_and_bosses_keep_their_own_spans() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z_span = |on: &ThreadOn| {
+            let a = (on.info.axis_point + *on.info.axis * on.info.start).z;
+            let b = (on.info.axis_point + *on.info.axis * on.info.end).z;
+            (a.min(b), a.max(b))
+        };
+        let box_body = kernel::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 80.0)).unwrap();
+        let top_cut = kernel::cylinder(Vec3::new(0.0, 0.0, 65.0), z, 4.0, 16.0).unwrap();
+        let bot_cut = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 4.0, 21.0).unwrap();
+        let body = kernel::boolean(&box_body, &top_cut, BoolOp::Cut).unwrap().unwrap();
+        let body = kernel::boolean(&body, &bot_cut, BoolOp::Cut).unwrap().unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Part".into(), body, 1));
+        let cosmetic = ThreadAsk { designation: Some("M8x1.25"), modeled: false, ..ask() };
+        let bot = z_span(&thread_on(&st, 1, Vec3::new(4.0, 0.0, 10.0), &cosmetic).unwrap());
+        let top = z_span(&thread_on(&st, 1, Vec3::new(4.0, 0.0, 72.0), &cosmetic).unwrap());
+        assert!((bot.0 - 0.0).abs() < 1e-6 && (bot.1 - 20.0).abs() < 1e-6, "bot {bot:?}");
+        assert!((top.0 - 65.0).abs() < 1e-6 && (top.1 - 80.0).abs() < 1e-6, "top {top:?}");
+
+        // Lower bore (0..30) split by cross-hole at z = 15 plus separate blind hole (55..80).
+        let lower_bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 2.1, 31.0).unwrap();
+        let cross = kernel::cylinder(Vec3::new(0.0, -40.0, 15.0), y, 3.675, 80.0).unwrap();
+        let upper_bore = kernel::cylinder(Vec3::new(0.0, 0.0, 55.0), z, 2.1, 26.0).unwrap();
+        let body = kernel::boolean(&box_body, &lower_bore, BoolOp::Cut).unwrap().unwrap();
+        let body = kernel::boolean(&body, &cross, BoolOp::Cut).unwrap().unwrap();
+        let body = kernel::boolean(&body, &upper_bore, BoolOp::Cut).unwrap().unwrap();
+        st.bodies[0] = ModelBody::new("Part".into(), body, 1);
+        let m5 = ThreadAsk { designation: Some("M5"), modeled: false, ..ask() };
+        let split = z_span(&thread_on(&st, 1, Vec3::new(2.1, 0.0, 5.0), &m5).unwrap());
+        let sep = z_span(&thread_on(&st, 1, Vec3::new(2.1, 0.0, 70.0), &m5).unwrap());
+        assert!((split.0 - 0.0).abs() < 1e-6 && (split.1 - 30.0).abs() < 1e-6, "split {split:?}");
+        assert!((sep.0 - 55.0).abs() < 1e-6 && (sep.1 - 80.0).abs() < 1e-6, "sep {sep:?}");
+
+        // Coaxial hole (0..10) and boss (80..95) of the same diameter on one body.
+        let hole = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 4.0, 11.0).unwrap();
+        let boss = kernel::cylinder(Vec3::new(0.0, 0.0, 80.0), z, 4.0, 15.0).unwrap();
+        let body = kernel::boolean(&box_body, &hole, BoolOp::Cut).unwrap().unwrap();
+        let body = kernel::boolean(&body, &boss, BoolOp::Union).unwrap().unwrap();
+        st.bodies[0] = ModelBody::new("Part".into(), body, 1);
+        let h_span = z_span(&thread_on(&st, 1, Vec3::new(4.0, 0.0, 5.0), &cosmetic).unwrap());
+        let b_span = z_span(&thread_on(&st, 1, Vec3::new(4.0, 0.0, 88.0), &cosmetic).unwrap());
+        assert!((h_span.0 - 0.0).abs() < 1e-6 && (h_span.1 - 10.0).abs() < 1e-6, "h_span {h_span:?}");
+        assert!((b_span.0 - 80.0).abs() < 1e-6 && (b_span.1 - 95.0).abs() < 1e-6, "b_span {b_span:?}");
     }
 }
