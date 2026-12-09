@@ -1156,9 +1156,9 @@ fn wire_point_pick(app: &SolveApp, sketch: u64, id: &str) -> Option<String> {
     wire_point_pick_in(&state.sketch(sketch)?.sketch, id)
 }
 
-fn selected_point_for(
+fn selected_point_for<'a>(
     active: Option<u64>,
-    sketch_of: &dyn Fn(u64) -> Option<&solidcraft_engine::sketch::Sketch>,
+    sketch_of: &dyn Fn(u64) -> Option<&'a solidcraft_engine::sketch::Sketch>,
     id: &str,
     takes_external: bool,
     takes_wire_point: bool,
