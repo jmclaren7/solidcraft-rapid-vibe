@@ -1061,7 +1061,7 @@ pub mod github;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod github_http;
 pub mod grant_store;
-pub use form::form_errors;
+pub use form::{form_errors, pick_exists};
 mod import;
 pub mod import_consent;
 pub mod install;
