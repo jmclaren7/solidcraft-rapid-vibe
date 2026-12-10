@@ -226,21 +226,30 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let range = 0..d.inputs.len();
     picks_range(host, d, &app.session, range, PickLayout::Group);
     host.advance_focus(d);
-    with_picks(app, d, host, |app, d, host| match &mut d.kind {
-        Kind::CapturePosition(capture) => crate::dialogs_capture::fields(capture, host),
-        Kind::Part(part) => crate::dialogs_parts::fields(app, part, &d.inputs, host),
-        Kind::Sheet(Sm::Flange { .. }) => {
-            dialogs_sheet::discover_flange_corners(app, d);
-            if let Kind::Sheet(sheet) = &mut d.kind {
-                dialogs_sheet::flange_fields(app, sheet, &d.inputs, host);
-                if let Some(edge) = dialogs_sheet::hovered_edge(sheet) {
-                    d.list_hover = Some((0, edge.clone()));
+    let mut name_rows = super::dense::NameRows::new(d);
+    if matches!(d.kind, Kind::CapturePosition(_)) {
+        with_picks(app, d, host, |_app, d, host| {
+            if let Kind::CapturePosition(capture) = &mut d.kind {
+                crate::dialogs_capture::fields(capture, host);
+            }
+        });
+    } else {
+        let scoped = &mut super::dense::BeforeSections::new(host, &mut name_rows);
+        with_picks(app, d, scoped, |app, d, host| match &mut d.kind {
+            Kind::Part(part) => crate::dialogs_parts::fields(app, part, &d.inputs, host),
+            Kind::Sheet(Sm::Flange { .. }) => {
+                dialogs_sheet::discover_flange_corners(app, d);
+                if let Kind::Sheet(sheet) = &mut d.kind {
+                    dialogs_sheet::flange_fields(app, sheet, &d.inputs, host);
+                    if let Some(edge) = dialogs_sheet::hovered_edge(sheet) {
+                        d.list_hover = Some((0, edge.clone()));
+                    }
                 }
             }
-        }
-        _ => {}
-    });
-    super::dense::edit_name_row(d, host)
+            _ => {}
+        });
+    }
+    name_rows.finish(d, host)
 }
 
 /// Present a dialog's own rows with the host holding the pick boxes its controls show, each

@@ -2464,6 +2464,265 @@ fn the_arrow_runs_between_from_and_to_references() {
     }
 }
 
+#[test]
+fn pipe_thicken_and_boundary_fill_show_body_name_row_for_new_body_only() {
+    use crate::dialogs::{Kind, apply_commands};
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::Sel;
+
+    let shows = |h: &Harness| {
+        let label = tr!("ui.body_name");
+        h.output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label) && !n.is_disabled())
+    };
+    let sent = |h: &Harness| {
+        let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).ok()?.into_iter().next()?;
+        let params = if cmd == "timeline.redefine" { params.get("params")?.clone() } else { params };
+        params.get("body_name").and_then(Value::as_str).map(str::to_string)
+    };
+
+    // Pipe
+    {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [80, 80, 0], "body_name": "Aside"})).unwrap();
+        let path_id = h.app.run("sketch.create", json!({"plane": "XY", "name": "PipePath"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["p1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![Sel::SketchCurve { id: "p1".into(), sketch: Some(path_id) }];
+        h.app.start("solid.pipe");
+        h.frames(3);
+        assert!(shows(&h), "pipe New Body enables Body Name");
+        assert_eq!(sent(&h), None);
+
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.extra.insert("body_name".into(), json!("  Tube "));
+            d.op_auto.manual = true;
+            if let Kind::Pipe { operation, .. } = &mut d.kind {
+                *operation = 1;
+            }
+        }
+        h.frames(2);
+        assert!(!shows(&h), "pipe Join disables Body Name");
+        assert_eq!(sent(&h), None);
+
+        if let Some(Kind::Pipe { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = 0;
+        }
+        h.frames(2);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Tube"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert!(crate::open_meshing::session_world(&h.app.session).body("Tube").is_some());
+
+        let pipe_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(pipe_id);
+        h.frames(3);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Tube"));
+    }
+
+    // Thicken
+    {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [80, 80, 0], "body_name": "Aside"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "SheetSketch"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"curves": ["l1"], "distance": 5, "body_name": "Sheet"})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Sheet".into() }];
+        h.app.start("surface.thicken");
+        h.frames(3);
+        assert!(shows(&h), "thicken New Body enables Body Name");
+        assert_eq!(sent(&h), None);
+
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.extra.insert("body_name".into(), json!("  Vane "));
+            d.op_auto.manual = true;
+            if let Kind::Surface(Surf::Thicken { operation, .. }) = &mut d.kind {
+                *operation = 1;
+            }
+        }
+        h.frames(2);
+        assert!(!shows(&h), "thicken Join disables Body Name");
+        assert_eq!(sent(&h), None);
+
+        if let Some(Kind::Surface(Surf::Thicken { operation, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = 0;
+        }
+        h.frames(2);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Vane"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert!(crate::open_meshing::session_world(&h.app.session).body("Vane").is_some());
+
+        let thicken_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(thicken_id);
+        h.frames(3);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Vane"));
+    }
+
+    // Boundary Fill
+    {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+        h.app.start("solid.boundary_fill");
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let Kind::BoundaryFill { cells, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+            assert!(!cells.is_empty());
+            for c in cells.iter_mut() {
+                c.2 = c.1 == "Inside Body1, Body2";
+            }
+        }
+        h.frames(2);
+        assert!(shows(&h), "boundary fill New Body enables Body Name");
+        assert_eq!(sent(&h), None);
+
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.extra.insert("body_name".into(), json!("  Core "));
+            if let Kind::BoundaryFill { operation, .. } = &mut d.kind {
+                *operation = 1;
+            }
+        }
+        h.frames(2);
+        assert!(!shows(&h), "boundary fill Join disables Body Name");
+        assert_eq!(sent(&h), None);
+
+        if let Some(Kind::BoundaryFill { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = 0;
+        }
+        h.frames(2);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Core"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert!(crate::open_meshing::session_world(&h.app.session).body("Core").is_some());
+
+        let bf_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(bf_id);
+        h.frames(3);
+        assert!(shows(&h));
+        assert_eq!(sent(&h).as_deref(), Some("Core"));
+    }
+}
+
+#[test]
+fn name_and_body_name_rows_appear_above_trailing_sections() {
+    use crate::dialogs::Kind;
+    use solidcraft_engine::Sel;
+
+    let rect = |key: &str| crate::scenario::rect_of(key).unwrap_or_else(|| panic!("missing rect for {key}"));
+    let body_name_key = format!("dialog:widget:{}", tr!("ui.body_name"));
+
+    // Extrude: Body Name & Name sit above Advanced (collapsed and expanded, New Body and Join).
+    {
+        let mut h = make(json!({}));
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        open(&mut h);
+        for expand in [false, true] {
+            if expand {
+                h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+                h.frames(2);
+            }
+            let adv = rect("dialog:section:Advanced");
+            let name = rect("dialog:widget:Name");
+            let body_name = rect(&body_name_key);
+            assert!(
+                name.bottom() <= body_name.top() + 0.5 && body_name.bottom() <= adv.top() + 0.5,
+                "extrude edit expand={expand}: {name:?} {body_name:?} {adv:?}"
+            );
+        }
+        if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = 1;
+        }
+        h.frames(2);
+        let adv = rect("dialog:section:Advanced");
+        let name = rect("dialog:widget:Name");
+        let body_name = rect(&body_name_key);
+        assert!(name.bottom() <= body_name.top() + 0.5 && body_name.bottom() <= adv.top() + 0.5, "extrude join: {name:?} {body_name:?} {adv:?}");
+    }
+
+    // Sweep: Body Name sits above Advanced when creating and both Name & Body Name sit above Advanced when editing.
+    {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        let profile = h.app.run("sketch.create", json!({"plane": "XY", "name": "Q"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let path = h.app.run("sketch.create", json!({"plane": "XZ", "name": "P"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [0, -40]], "ids": ["up"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+
+        h.app.session.selection = vec![Sel::Profile { sketch: profile, index: 0 }];
+        h.app.start("solid.sweep");
+        h.frames(3);
+        let adv = rect("dialog:section:Advanced");
+        let body_name = rect(&body_name_key);
+        assert!(body_name.bottom() <= adv.top() + 0.5, "new sweep: {body_name:?} {adv:?}");
+
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: Some(path) }];
+            d.extra.insert("body_name".into(), json!("Rail"));
+        }
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+
+        let sweep_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(sweep_id);
+        h.frames(3);
+        let adv = rect("dialog:section:Advanced");
+        let name = rect("dialog:widget:Name");
+        let body_name = rect(&body_name_key);
+        assert!(name.bottom() <= body_name.top() + 0.5 && body_name.bottom() <= adv.top() + 0.5, "edit sweep: {name:?} {body_name:?} {adv:?}");
+    }
+
+    // Boundary Fill & Fillet: Name and Body Name sit above Options.
+    {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Main"})).unwrap();
+        h.app
+            .run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new", "body_name": "Second"}))
+            .unwrap();
+        h.app.run("solid.boundary_fill", json!({"tools": ["Main", "Second"], "cells": [[15, 15, 10]], "body_name": "Fill"})).unwrap();
+        let bf_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(bf_id);
+        h.frames(3);
+        let opts = rect("dialog:section:Options");
+        let name = rect("dialog:widget:Name");
+        let body_name = rect(&body_name_key);
+        assert!(name.bottom() <= body_name.top() + 0.5 && body_name.bottom() <= opts.top() + 0.5, "boundary fill: {name:?} {body_name:?} {opts:?}");
+        h.app.dialog = None;
+
+        h.app.run("solid.fillet", json!({"body": "Main", "edges": [[0, 10, 20]], "radius": 1})).unwrap();
+        let fillet_id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(fillet_id);
+        h.frames(3);
+        let opts = rect("dialog:section:Options");
+        let name = rect("dialog:widget:Name");
+        assert!(name.bottom() <= opts.top() + 0.5, "fillet edit: {name:?} {opts:?}");
+    }
+}
+
 /// A new Extrude with a box made before it: a sketch's square, its profile picked, the dialog open.
 fn new_extrude_over_a_box() -> Harness {
     let mut h = Harness::new();

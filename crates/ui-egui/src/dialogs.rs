@@ -101,6 +101,11 @@ pub const MODIFIERS: &[ToolModifiers] = &[
 pub(crate) const OPS: [&str; 4] = ["new", "join", "cut", "intersect"];
 pub(crate) const OP_LABELS: [&str; 4] = ["New Body", "Join", "Cut", "Intersect"];
 
+/// Whether operation index `operation` creates a new body (`OPS` `"new"` or `New Component`).
+pub(crate) fn op_is_new_body(operation: usize) -> bool {
+    OPS.get(operation).copied().unwrap_or("new") == "new"
+}
+
 /// Whether `kind` is a feature whose command takes `body_name`, and if so whether its operation is
 /// New Body (or Extrude's New Component, which has no entry in [`OPS`]): only then does the
 /// feature name a body of its own (#20776).
@@ -110,10 +115,13 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
         | Kind::Revolve { operation, .. }
         | Kind::Loft { operation, .. }
         | Kind::Sweep { operation, .. }
-        | Kind::Primitive { operation, .. } => *operation,
+        | Kind::Primitive { operation, .. }
+        | Kind::Pipe { operation, .. }
+        | Kind::BoundaryFill { operation, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => *operation,
         _ => return None,
     };
-    Some(OPS.get(operation).copied().unwrap_or("new") == "new")
+    Some(op_is_new_body(operation))
 }
 
 /// The body name typed in a dialog's Body Name row: what a New Body feature names its body. Empty
