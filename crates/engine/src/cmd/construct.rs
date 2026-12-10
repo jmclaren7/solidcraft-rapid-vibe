@@ -298,28 +298,38 @@ pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormErr
     })
 }
 
-/// A reference from its JSON form.
+/// A reference from its JSON form, with picked faces and edges named in the session's model.
 pub(super) fn geo(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
     geo_in(s, v, cmd, what, &s.model.state())
 }
 
 /// [`geo`], with its picked faces and edges named in `st`: the state the reference is found in.
 fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft_doc::ModelState) -> Result<GeoRef> {
+    let mut g = geo_unnamed(s, v, cmd, what)?;
+    g.name_picks(st);
+    Ok(g)
+}
+
+/// A reference from its JSON form without naming picked faces, edges or vertices yet.
+///
+/// Construction constructors parse world picks here and let `add_feature` name them once moved
+/// into the active component's frame (#30211).
+pub(super) fn geo_unnamed(s: &Session, v: Option<&Value>, cmd: &str, what: &str) -> Result<GeoRef> {
     let v = v.ok_or_else(|| bad(cmd, format!("`{what}` is required: {REF}")))?;
-    let mut g = match geo_form(v) {
-        Ok(GeoForm::Saved(g)) => g,
-        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None },
-        Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
-        Ok(GeoForm::Vertex(at)) => GeoRef::Vertex { at, edges: None },
+    match geo_form(v) {
+        Ok(GeoForm::Saved(g)) => Ok(g),
+        Ok(GeoForm::Face(at)) => Ok(GeoRef::Face { at, name: None }),
+        Ok(GeoForm::Edge(at)) => Ok(GeoRef::Edge { at, name: None }),
+        Ok(GeoForm::Vertex(at)) => Ok(GeoRef::Vertex { at, edges: None }),
         Ok(GeoForm::Sketch { sketch, part }) => {
             let sketch = sketch_id(s, Some(sketch), cmd, what)?;
             match part {
-                Some(SketchPart::Point(point)) => GeoRef::SketchPoint { sketch, point: point.to_string() },
-                Some(SketchPart::Curve(curve)) => GeoRef::SketchCurve { sketch, curve: curve.to_string() },
-                None => return Err(bad(cmd, format!("`{what}`: {SKETCH_PART}"))),
+                Some(SketchPart::Point(point)) => Ok(GeoRef::SketchPoint { sketch, point: point.to_string() }),
+                Some(SketchPart::Curve(curve)) => Ok(GeoRef::SketchCurve { sketch, curve: curve.to_string() }),
+                None => Err(bad(cmd, format!("`{what}`: {SKETCH_PART}"))),
             }
         }
-        Ok(GeoForm::Point(p)) => GeoRef::Point { p },
+        Ok(GeoForm::Point(p)) => Ok(GeoRef::Point { p }),
         Ok(GeoForm::Plane(plane)) => {
             // A bare component origin datum key (`o:2/origin/O`, `o:2/origin/X`, `o:2/origin/XY`)
             // names a point or an axis as often as a plane, and only the plane items reach
@@ -333,40 +343,38 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
                 .and_then(crate::origins::datum)
                 .filter(|d| matches!(d.item, DatumItem::O | DatumItem::X | DatumItem::Y | DatumItem::Z));
             match datum {
-                Some(datum) => GeoRef::Datum { datum },
-                None => GeoRef::Plane { plane: plane_param(s, Some(plane), cmd)? },
+                Some(datum) => Ok(GeoRef::Datum { datum }),
+                None => Ok(GeoRef::Plane { plane: plane_param(s, Some(plane), cmd)? }),
             }
         }
         Ok(GeoForm::Axis(a)) => {
             if ["x", "y", "z"].contains(&a.to_ascii_lowercase().as_str()) {
-                GeoRef::World { axis: a.to_ascii_uppercase() }
+                Ok(GeoRef::World { axis: a.to_ascii_uppercase() })
             } else {
                 // Kept by its id (#28953): an id or a name finds the axis here, once.
                 match construction_feature(s, a, "construction axis", cmd)? {
-                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
+                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => Ok(GeoRef::Axis { feature: f.id.into() }),
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
-                        Some(datum) => GeoRef::Datum { datum },
-                        None => return Err(bad(cmd, format!("no axis `{a}`"))),
+                        Some(datum) => Ok(GeoRef::Datum { datum }),
+                        None => Err(bad(cmd, format!("no axis `{a}`"))),
                     },
                 }
             }
         }
         Ok(GeoForm::ConstructPoint(n)) => {
             match construction_feature(s, n, "construction point", cmd)? {
-                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
+                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => Ok(GeoRef::ConstructPoint { feature: f.id.into() }),
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
-                    Some(datum) => GeoRef::Datum { datum },
-                    None => return Err(bad(cmd, format!("no construction point `{n}`"))),
+                    Some(datum) => Ok(GeoRef::Datum { datum }),
+                    None => Err(bad(cmd, format!("no construction point `{n}`"))),
                 },
             }
         }
-        Err(GeoFormError::Saved(e)) => return Err(bad(cmd, format!("`{what}`: {e}"))),
-        Err(GeoFormError::Unknown) => return Err(bad(cmd, format!("`{what}` must be {REF}"))),
-    };
-    g.name_picks(st);
-    Ok(g)
+        Err(GeoFormError::Saved(e)) => Err(bad(cmd, format!("`{what}`: {e}"))),
+        Err(GeoFormError::Unknown) => Err(bad(cmd, format!("`{what}` must be {REF}"))),
+    }
 }
 
 /// The construction axis, point or plane (`what`) a command names by its id or its name (#28953):
@@ -409,33 +417,29 @@ fn plane(s: &mut Session, p: &Value, plane: PlaneRef) -> Result<Value> {
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
 
+fn axis_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
+    let made = picked_axis(s, cmd, p)?.ok_or_else(|| bad(cmd, "not an axis made of picks"))?;
+    axis(s, p, made)
+}
+
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
-    let face = geo(s, p.get("face"), "construct.axis.through_cylinder", "face")?;
-    axis(s, p, AxisDef::ThroughFace { face })
+    axis_of_picks(s, p, "construct.axis.through_cylinder")
 }
 
 fn axis_normal(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "construct.axis.normal_to_face";
-    let face = geo(s, p.get("face"), cmd, "face")?;
-    let point = geo(s, p.get("point"), cmd, "point")?;
-    axis(s, p, AxisDef::NormalToFace { face, point })
+    axis_of_picks(s, p, "construct.axis.normal_to_face")
 }
 
 fn axis_planes(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "construct.axis.two_planes";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
-    axis(s, p, AxisDef::TwoPlanes { a, b })
+    axis_of_picks(s, p, "construct.axis.two_planes")
 }
 
 fn axis_points(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "construct.axis.two_points";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
-    axis(s, p, AxisDef::TwoPoints { a, b })
+    axis_of_picks(s, p, "construct.axis.two_points")
 }
 
 fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
-    let edge = geo(s, p.get("edge"), "construct.axis.edge", "edge")?;
-    axis(s, p, AxisDef::Edge { edge })
+    axis_of_picks(s, p, "construct.axis.edge")
 }
 
 fn point_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
@@ -476,8 +480,8 @@ fn point_average(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The points of a point at their average, read and checked as `construct.point.average` reads
-/// them, with their picks named in `st`.
-fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Vec<GeoRef>> {
+/// them, naming their picks in `st` when given.
+fn average_points(s: &Session, cmd: &str, p: &Value, st: Option<&solidcraft_doc::ModelState>) -> Result<Vec<GeoRef>> {
     let Some(list) = p.get("points").and_then(Value::as_array) else {
         return Err(bad(cmd, format!("`points` is required: a list of two or more of {REF}")));
     };
@@ -487,21 +491,28 @@ fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
     if list.len() > MAX_AVERAGE_POINTS {
         return Err(bad(cmd, format!("`points` takes at most {MAX_AVERAGE_POINTS} points")));
     }
-    list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
+    match st {
+        Some(st) => list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect(),
+        None => list.iter().map(|v| geo_unnamed(s, Some(v), cmd, "points")).collect(),
+    }
 }
 
 /// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
-/// `cmd` makes no point). Shared by the constructors and the world-to-authoring-frame boundary,
-/// which maps an edit's saved references once (`frames`).
-pub(crate) fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
-    picked_point_in(s, cmd, p, &s.model.state())
+/// `cmd` makes no point), leaving picks unnamed until moved into the authoring frame.
+fn picked_point(s: &Session, cmd: &str, p: &Value) -> Result<Option<PointDef>> {
+    picked_point_with(s, cmd, p, None)
 }
 
-/// [`picked_point`], with its picked faces and edges named in `st`. The frame boundary reads
-/// world picks with nothing to name them in: named in the component's own model before they are
-/// moved into its frame, a pick would take the name of whatever lies there unmoved.
+/// [`picked_point`], with its picked faces and edges named in `st`.
 pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<PointDef>> {
-    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
+    picked_point_with(s, cmd, p, Some(st))
+}
+
+fn picked_point_with(s: &Session, cmd: &str, p: &Value, st: Option<&solidcraft_doc::ModelState>) -> Result<Option<PointDef>> {
+    let pick = |key: &str| match st {
+        Some(st) => geo_in(s, p.get(key), cmd, key, st),
+        None => geo_unnamed(s, p.get(key), cmd, key),
+    };
     Ok(Some(match cmd {
         "construct.point.vertex" => PointDef::At { point: pick("point")? },
         "construct.point.two_edges" => PointDef::TwoEdges { a: pick("a")?, b: pick("b")? },
@@ -532,7 +543,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
 
 fn plane_mid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.midplane";
-    let (a, b) = (geo(s, p.get("a"), cmd, "a")?, geo(s, p.get("b"), cmd, "b")?);
+    let (a, b) = (geo_unnamed(s, p.get("a"), cmd, "a")?, geo_unnamed(s, p.get("b"), cmd, "b")?);
     plane(s, p, PlaneRef::Midplane { a: Box::new(a), b: Box::new(b), old_frame: false })
 }
 
@@ -555,9 +566,10 @@ fn plane_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 
 /// The construction planes made of picks alone, read from `cmd`'s parameters as that command
 /// reads them (`None`: `cmd` makes no such plane). Shared by the constructors and the
-/// world-to-authoring-frame boundary, which maps an edit's saved references once (`frames`).
+/// world-to-authoring-frame boundary, which maps an edit's saved references once (`frames`),
+/// leaving picks unnamed until moved.
 pub(crate) fn picked_plane(s: &Session, cmd: &str, p: &Value) -> Result<Option<PlaneRef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key).map(Box::new);
+    let pick = |key: &str| geo_unnamed(s, p.get(key), cmd, key).map(Box::new);
     Ok(Some(match cmd {
         "construct.plane.two_edges" => PlaneRef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.plane.axis_point" => PlaneRef::AxisPoint { axis: pick("axis")?, point: pick("point")? },
@@ -584,9 +596,9 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
 
 /// The construction axes, read from `cmd`'s parameters as that command reads them (`None`:
 /// `cmd` makes no axis). Shared by the constructors and the world-to-authoring-frame boundary,
-/// which maps an edit's saved references once (`frames`).
+/// which maps an edit's saved references once (`frames`), leaving picks unnamed until moved.
 pub(crate) fn picked_axis(s: &Session, cmd: &str, p: &Value) -> Result<Option<AxisDef>> {
-    let pick = |key: &str| geo(s, p.get(key), cmd, key);
+    let pick = |key: &str| geo_unnamed(s, p.get(key), cmd, key);
     Ok(Some(match cmd {
         "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
         "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
@@ -611,14 +623,14 @@ pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &Geo
 
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.tangent";
-    let face = geo(s, p.get("face"), cmd, "face")?;
+    let face = geo_unnamed(s, p.get("face"), cmd, "face")?;
     let at = match (p.get("at").and_then(vec3), &face) {
         (Some(a), _) => a,
         (None, GeoRef::Face { at, .. }) => *at,
         _ => return Err(bad(cmd, "`at` is required: where the plane touches the face")),
     };
     let reference = match p.get("reference").filter(|v| !v.is_null()) {
-        Some(_) => Some(Box::new(geo(s, p.get("reference"), cmd, "reference")?)),
+        Some(_) => Some(Box::new(geo_unnamed(s, p.get("reference"), cmd, "reference")?)),
         None => None,
     };
     let angle = match p.get("angle").filter(|v| !v.is_null()) {
@@ -635,7 +647,7 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "construct.plane.along_path";
-    let path = geo(s, p.get("path"), cmd, "path")?;
+    let path = geo_unnamed(s, p.get("path"), cmd, "path")?;
     let t = t_param(s, p, cmd)?;
     let chain = chain_param(p, cmd)?;
     let lie_along = match p.get("orientation") {

@@ -13935,7 +13935,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    let world_at = if f.component == 0 { *at } else { solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *at) };
+                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(world_at),"name":name}));
                     (saved_path_pick(s, &st, f.component, *at, name), None)
                 }
                 _ => return None,
@@ -13955,7 +13956,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    let world_at = if f.component == 0 { *at } else { solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *at) };
+                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(world_at),"name":name}));
                     saved_path_pick(s, &st, f.component, *at, name)
                 }
                 _ => return None,
@@ -13969,7 +13971,12 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d
         }
         FeatureKind::ConstructionPlane {
-            plane: PlaneRef::AxisPoint { .. } | PlaneRef::TwoEdges { .. } | PlaneRef::ThreePoints { .. } | PlaneRef::Perpendicular { .. },
+            plane:
+                PlaneRef::AxisPoint { .. }
+                | PlaneRef::TwoEdges { .. }
+                | PlaneRef::ThreePoints { .. }
+                | PlaneRef::Perpendicular { .. }
+                | PlaneRef::SquareToLine { .. },
         } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
@@ -13985,7 +13992,11 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 // points also need a visible pick to keep the shared form complete; a reference
                 // that cannot be shown now leaves its row empty to pick again.
                 let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
-                let (Some(pick), Ok(saved)) = (saved_pick(s, reference), serde_json::to_value(reference)) else { continue };
+                let pick = {
+                    let _world = WorldRefill::start();
+                    saved_pick(s, reference)
+                };
+                let (Some(pick), Ok(saved)) = (pick, serde_json::to_value(reference)) else { continue };
                 input.items = vec![pick];
                 d.extra.insert(key.into(), saved);
             }

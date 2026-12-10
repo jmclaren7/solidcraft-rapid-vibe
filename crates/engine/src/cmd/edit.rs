@@ -4670,9 +4670,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
     trial.construct_only = blend;
     let r = {
-        // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
-        // the complete definition, or captures a face directly in the authoring frame.
-        let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
+        // These plane constructors map their complete definitions or capture faces directly in the
+        // authoring frame, rather than through `frames::map_local`.
+        let _world =
+            matches!(spec.id, "construct.plane.offset" | "construct.plane.midplane" | "construct.plane.tangent" | "construct.plane.along_path")
+                .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;

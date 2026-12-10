@@ -72,8 +72,13 @@ const BOX_EDIT: &str = "solid.box (edit)";
 
 /// The construction planes made of picks alone (`cmd::picked_plane`): their references are
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
-const PICKED_PLANES: [&str; 4] =
-    ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+const PICKED_PLANES: [&str; 5] = [
+    "construct.plane.axis_point",
+    "construct.plane.two_edges",
+    "construct.plane.three_points",
+    "construct.plane.perpendicular",
+    "construct.plane.square_to_line",
+];
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
@@ -1623,8 +1628,8 @@ fn map_local_with_input(
         return Some(out);
     }
     if PICKED_POINTS.contains(&id) && placed(s) {
-        // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
-        // named once they are in the component's frame, by the command (`picked_point_in`).
+        // An Edit Feature (`timeline.redefine`) of a point, as of an axis: world picks stay
+        // unnamed until moved into the component's frame and named by `add_feature`.
         let def = crate::cmd::picked_point_in(s, id, params, &solidcraft_doc::ModelState::default()).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);

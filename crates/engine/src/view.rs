@@ -2098,7 +2098,7 @@ fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::Const
         .iter()
         .filter_map(|c| {
             let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
-            // With a joint drag's shown frame, so it follows its part while that is dragged.
+            // Wherever its first placement is shown (pending moves, poses, or drags), so it follows its part.
             let m = s.shown_component_transform(f.component);
             if solidcraft_doc::is_identity(&m) {
                 return Some((c.feature, c.name.clone(), c.geom.clone()));
