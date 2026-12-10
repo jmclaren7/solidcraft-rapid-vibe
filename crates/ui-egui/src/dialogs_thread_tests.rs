@@ -468,6 +468,10 @@ fn a_saved_thread_reopens_with_every_option() {
         (json!({"designation":"M20","from":[10,0,20],"up_to":[10,0,5]}), vec!["Cylindrical face", START_END, UP_TO]),
         (json!({"designation":"M20","up_to":"XY","from":[10,0,20]}), vec!["Cylindrical face", START_END, UP_TO]),
         (json!({"designation":"M20","length":"8 mm","offset":"3 mm","from":[10,0,20]}), vec!["Cylindrical face", START_END]),
+        (
+            json!({"designation":"M20","offset":"3 mm","from":[10,0,20],"tip":"end","chamfer_angle":"30 deg","chamfer_depth":"0.5 mm"}),
+            vec!["Cylindrical face", START_END],
+        ),
     ] {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1600,"height":1400}));
@@ -490,8 +494,11 @@ fn a_saved_thread_reopens_with_every_option() {
                 _ => assert_eq!(&p[key], value, "{key} in {p}"),
             }
         }
-        let extent = if made.get("length").is_some() { "length" } else { "up_to" };
-        assert_eq!(p["extent"], extent);
+        if let Some(extent) = made.get("length").map(|_| "length").or_else(|| made.get("up_to").map(|_| "up_to")) {
+            assert_eq!(p["extent"], extent);
+        } else {
+            assert!(p.get("extent").is_none(), "full extent stays out: {p}");
+        }
         if made["designation"] == "S20x4" {
             assert_eq!(p["series"], "buttress_metric", "the series is saved resolved");
             assert!(shown("Steep Flank") && shown("Chamfer Angle") && shown("Fade Length"));
@@ -1106,13 +1113,18 @@ fn grouped_thread_dialog_preserves_coincident_body_identities_and_missing_slots(
     assert!(apply_commands(&app, &d).is_err());
 }
 
-/// A stud is chamfered at both ends: the Chamfer row's Both sends the command's `tip: both`, and
-/// its Start goes back to the start alone (#20629). Both is a choice of the row, not a check box.
+/// A stud is chamfered at both ends, the start, or the far end: the Chamfer row's Both sends the
+/// command's `tip: both`, End sends `tip: end`, and Start goes back to the start alone (#20629,
+/// #29702). Both is a choice of the row, not a check box.
 #[test]
 fn a_thread_can_be_chamfered_at_both_ends() {
     let mut h = shaft();
     choose(&mut h, "Chamfer", "Start");
     assert_eq!(params(&h)["tip"], "start");
+    choose(&mut h, "Chamfer", "End");
+    assert_eq!(params(&h)["tip"], "end");
+    assert_eq!(options(&h).tip, ThreadTip::End);
+    assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
     choose(&mut h, "Chamfer", "Both");
     assert_eq!(params(&h)["tip"], "both");
     assert_eq!(options(&h).tip, ThreadTip::Both);
@@ -1149,9 +1161,9 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     assert_eq!(p["offset"], "4 mm");
 }
 
-/// Review of #23145: with an offset the start lies inside the face, which no chamfer reaches, so
-/// the Chamfer row offers no Start, and its Both is the command's `tip: both`, the far end, as the
-/// refusal of `tip: start` advises. The stud it makes builds, the far end its free one. An offset
+/// Review of #23145 / #29702: with an offset the start lies inside the face, which no chamfer
+/// reaches, so the Chamfer row offers no Start, while End and Both chamfer the free far end. The
+/// stud it makes builds with both `tip: end` and `tip: both`, the far end its free one. An offset
 /// of 0 is none: the start-end pick stays away and Start chamfers the start again.
 #[test]
 fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
@@ -1165,22 +1177,30 @@ fn a_chamfer_with_an_offset_is_the_far_ends_and_a_zero_offset_is_none() {
     type_in(&mut h, "Offset", "2 mm");
     assert_eq!(inputs(&h), ["Cylindrical face", START_END], "an offset starts at an end");
     click(&mut h, &["dialog:Chamfer"]);
-    for (choice, offered) in [("None", true), ("Start", false), ("Both", true)] {
+    for (choice, offered) in [("None", true), ("Start", false), ("End", true), ("Both", true)] {
         assert_eq!(scenario::handle_at(&format!("dialog:Chamfer:{choice}")).is_some(), offered, "{choice} with an offset");
     }
-    click(&mut h, &["dialog:Chamfer:Both"]);
+    click(&mut h, &["dialog:Chamfer:End"]);
     assert!(shown("Chamfer Angle") && shown("Chamfer Depth"));
+    assert_eq!((&params(&h)["tip"], &params(&h)["offset"]), (&json!("end"), &json!("2 mm")));
     click(&mut h, &["dialog:Modeled"]);
     let (cmd, mut p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
-    assert_eq!((&p["tip"], &p["offset"]), (&json!("both"), &json!("2 mm")), "{p}");
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("end"), &json!("2 mm")), "{p}");
     // From the top of the 10 mm shaft: the thread runs z 8 down to 0, whose end is free.
+    p["from"] = json!([0, 0, 10]);
+    h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    // Both also works and builds with an offset.
+    choose(&mut h, "Chamfer", "Both");
+    let (cmd, mut p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((&p["tip"], &p["offset"]), (&json!("both"), &json!("2 mm")), "{p}");
     p["from"] = json!([0, 0, 10]);
     h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
 }
 
 /// Review of #23317: clearing the offset brings back the chamfer the user chose. A Start chosen
 /// before the offset is typed is sent with it as `tip: both`, but the window keeps the user's
-/// Start, so an offset of 0 (none) sends `tip: start` again.
+/// Start, so an offset of 0 (none) sends `tip: start` again. End stays `tip: end` with or
+/// without an offset.
 #[test]
 fn clearing_the_offset_brings_back_the_chosen_start_chamfer() {
     let mut h = shaft();
@@ -1191,6 +1211,14 @@ fn clearing_the_offset_brings_back_the_chosen_start_chamfer() {
     type_in(&mut h, "Offset", "0 mm");
     assert_eq!(params(&h)["tip"], "start");
     assert_eq!(options(&h).tip, ThreadTip::Start);
+
+    choose(&mut h, "Chamfer", "End");
+    type_in(&mut h, "Offset", "2 mm");
+    assert_eq!(params(&h)["tip"], "end");
+    assert_eq!(options(&h).tip, ThreadTip::End);
+    type_in(&mut h, "Offset", "0 mm");
+    assert_eq!(params(&h)["tip"], "end");
+    assert_eq!(options(&h).tip, ThreadTip::End);
 }
 
 /// Review of #23317: the offset is a length like the thread's own, so a bare number in an inch

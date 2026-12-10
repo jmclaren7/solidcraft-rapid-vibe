@@ -109,7 +109,7 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, series: ThreadItem) -> Resu
 /// (an expression whose parameters made it negative) alike.
 pub const THREAD_OFFSET_NEGATIVE: &str = "a thread's offset must be 0 or more: it is how far from the end it starts at (`from`) the thread starts";
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
-pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
+pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer the far end with `tip: end` or `both`";
 
 /// How far a thread runs along its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -148,9 +148,10 @@ pub(super) struct ThreadAsk<'a> {
     pub offset: f64,
     /// A modelled thread needs to know how each of its ends meets the face's ends.
     pub modeled: bool,
-    /// The thread's free ends are chamfered (a Thread's `tip`): a cosmetic thread then needs to
-    /// know which of its ends are free too, where its chamfers are cut ([`cut_tip`]).
-    pub chamfered: bool,
+    /// Which free ends of the thread are chamfered ([`cut_tip`], [`tip_ends`]): a cosmetic
+    /// thread with a chamfered tip needs to know which of its ends are free too, and `End` on a
+    /// full-face thread resolves the start end by the same rule as a partial thread.
+    pub tip: ThreadTip,
     /// The runout at the end away from where the thread starts, as (mm, pitches): its length
     /// is mm + pitches x the pitch. The start never fades: it runs off its free end.
     pub ease_out: (f64, f64),
@@ -204,7 +205,7 @@ pub(super) struct ThreadOn {
     taper: Option<f64>,
     cyl: kernel::CylinderFace,
     /// How the thread's start and end meet the face (modelled threads, and a cosmetic one with
-    /// chamfered ends, [`ThreadAsk::chamfered`]).
+    /// chamfered ends, [`ThreadAsk::tip`]).
     ends: [End; 2],
     steep: SteepFlank,
     /// Runout lengths (mm) at the thread's start and end along the axis.
@@ -559,6 +560,13 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         Ok((a, b))
     };
     let from_side = |ends: &mut FaceEnds| start_side(ends, ask.from.map(along), along(p));
+    let full_side = |ends: &mut FaceEnds| -> Result<usize> {
+        if ask.tip == ThreadTip::End {
+            from_side(ends)
+        } else {
+            Ok(ask.from.map(|q| usize::from((along(q) - lo).abs() > (hi - along(q)).abs())).unwrap_or(0))
+        }
+    };
     // An external taper thread runs its standard length (ISO 7-1's useful thread, NPT's
     // effective thread L2) unless told otherwise; an internal one the face, as a tapped hole.
     let extent = match (ask.extent, taper && !cyl.internal) {
@@ -571,7 +579,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             let (a, b) = span(side, if side == 0 { hi } else { lo })?;
             (a, b, side)
         }
-        Extent::Full => (lo, hi, ask.from.map(|q| usize::from((along(q) - lo).abs() > (hi - along(q)).abs())).unwrap_or(0)),
+        Extent::Full => (lo, hi, full_side(&mut ends)?),
         Extent::Length(l) => {
             if !(l > 0.0) {
                 return Err(DocError::Invalid("thread length must be positive".into()));
@@ -590,7 +598,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
                 (a, b, side)
             } else if l >= hi - lo - pitch * 1e-3 {
                 // As long as the face (or longer): it runs the whole face from either end.
-                (lo, hi, ask.from.map(|q| usize::from((along(q) - lo).abs() > (hi - along(q)).abs())).unwrap_or(0))
+                (lo, hi, full_side(&mut ends)?)
             } else {
                 let side = from_side(&mut ends)?;
                 let (a, b) = span(side, if side == 0 { lo + l } else { hi - l })?;
@@ -629,7 +637,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // A shoulder whose check the kernel couldn't make keeps the square stop, and the feature says so.
     let mut unchecked = false;
     let mut kind = |at: f64, side: usize| -> Result<End> {
-        Ok(if !(ask.modeled || ask.chamfered) || !near(at, side) {
+        Ok(if !(ask.modeled || ask.tip != ThreadTip::None) || !near(at, side) {
             End::Inside
         } else if !ends.free(side)? {
             let at_end = (if side == 0 { at - lo } else { hi - at }) < pitch * 1e-3;
@@ -1259,7 +1267,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         from: from.map(|q| q.0),
         offset,
         modeled: *modeled,
-        chamfered: *tip != ThreadTip::None,
+        tip: *tip,
         ease_out: (0.0, 0.0),
         to_bottom: *to_bottom,
         tapped: false,
@@ -1870,9 +1878,9 @@ fn legacy_chamfer_ends(mut input: Traced, t: &ThreadInfo, groove: &ThreadGroove,
 }
 
 /// The chamfered ends of a thread at the free ends `tip` names (`Start`: the end of the axis
-/// `from`, which must be free; `Both`: each free end), each the chamfer of the end's rim
-/// ([`chamfer_ends`]) with its cone `angle` to the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
-/// outside the cone that reaches the diameter d_f = d - 2 `depth` at the face's end, so the last
+/// `from`, which must be free; `End`: the free end the thread runs to, away from `from`; `Both`:
+/// each free end), each the chamfer of the end's rim ([`chamfer_ends`]) with its cone `angle` to
+/// the axis (default 45°). On a shaft (ISO 4753, chamfered end CH): the material
 /// teeth taper into it. In a hole: the entry's countersink, the material inside the cone that
 /// opens to the minor diameter plus 2 `depth` at the face, so the first teeth taper out of it.
 /// ISO 4753 bounds a shaft's d_f by the external thread's minor diameter; for an ISO metric
@@ -1942,11 +1950,18 @@ fn tip_ends(
     let mut out = Vec::new();
     let mut any_free = false;
     let free = |side: usize| ends.get(side) == Some(&End::Free);
+    let far = 1 - from.min(1);
     if tip == ThreadTip::Start && !free(from) {
-        return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: both`, or start the thread from its free end".into()));
+        return Err(DocError::Invalid("the end the thread starts from is not a free end (material goes on past it, or the thread stops inside the face): chamfer it with `tip: end` or `both`, or start the thread from its free end".into()));
+    }
+    if tip == ThreadTip::End && !free(far) {
+        let advice = if free(from) { ": chamfer the free end it starts from with `tip: start` or `both`" } else { "" };
+        return Err(DocError::Invalid(format!(
+            "the end the thread runs to is not a free end (material goes on past it, or the thread stops inside the face){advice}"
+        )));
     }
     for (side, at, out_dir) in [(0usize, t.start, -k), (1, t.end, k)] {
-        if !free(side) || (tip == ThreadTip::Start && side != from) {
+        if !free(side) || (tip == ThreadTip::Start && side != from) || (tip == ThreadTip::End && side != far) {
             continue;
         }
         any_free = true;
@@ -2115,7 +2130,7 @@ mod tests {
             from: None,
             offset: 0.0,
             modeled: true,
-            chamfered: false,
+            tip: ThreadTip::None,
             ease_out: (0.0, 0.0),
             to_bottom: false,
             tapped: false,
