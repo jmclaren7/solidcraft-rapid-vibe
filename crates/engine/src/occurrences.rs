@@ -643,21 +643,28 @@ impl Session {
         }
     }
 
-    /// Where component `component`'s first placement is shown: the design's own
-    /// ([`solidcraft_doc::Document::component_transform`]) with a joint drag's shown frame over it
-    /// ([`Session::drag_moves`]), so what is drawn in the component's frame (its construction
-    /// geometry) follows the part while it is dragged.
+    /// Where component `component`'s first placement is shown: uncaptured moves
+    /// ([`Session::pending_moves`]), previewed motion poses ([`Session::pending_poses`]), and any
+    /// joint drag's shown frame ([`Session::drag_moves`]) over the design's own
+    /// ([`solidcraft_doc::Document::component_transform`]), so what is drawn in the component's
+    /// frame (its construction geometry) follows the part wherever it is shown.
     pub fn shown_component_transform(&self, component: u64) -> Mat {
-        let moves = self.drag_moves();
-        if moves.is_empty() {
+        if component == 0 {
+            return IDENTITY;
+        }
+        let drag = self.drag_moves();
+        if drag.is_empty() && self.pending_moves.is_empty() && self.pending_poses.is_none() {
             return self.doc.component_transform(component);
         }
-        let mut world = IDENTITY;
-        for id in self.doc.first_path(component) {
-            let Some(o) = self.doc.occurrences.iter().find(|o| o.id == id) else { return self.doc.component_transform(component) };
-            world = mat_mul(&world, moves.get(&id).unwrap_or(&o.transform));
+        let path = self.doc.first_path(component);
+        if path.is_empty() {
+            return self.doc.component_transform(component);
         }
-        world
+        let mut moves = self.pending_moves.clone();
+        moves.extend(drag.iter().map(|(o, m)| (*o, *m)));
+        self.occurrence_placement_among(&path, &moves, &self.shown_poses())
+            .map(|p| p.world)
+            .unwrap_or_else(|_| self.doc.component_transform(component))
     }
 
     /// [`Session::occurrence_placement`] as the view shows it: with a joint drag's shown frame

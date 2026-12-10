@@ -1282,6 +1282,38 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
     add_feature_in(s, p, kind, false)
 }
 
+/// Name any unnamed face, edge, vertex or snap picks on construction features against the
+/// model state in the feature's authoring frame (#30211).
+///
+/// Picks that already carry a persistent name are left untouched; world picks in a moved
+/// component are transformed to the authoring frame first so they match the bodies there.
+fn name_construction_picks(s: &Session, kind: &mut FeatureKind) -> Result<()> {
+    if !matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }) {
+        return Ok(());
+    }
+    let world = if s.active_component == 0 && !s.doc.occurrences.is_empty() { Some(s.world_state()?) } else { None };
+    let model_state = s.model.state();
+    let st = match &world {
+        Some(w) => std::borrow::Cow::Borrowed(&**w),
+        None => solidcraft_doc::state_in_frame_at(&s.placed_document(), &model_state, s.active_component, s.active_component_frame())?,
+    };
+    match kind {
+        FeatureKind::ConstructionPlane { plane } => plane.name_picks(&st),
+        FeatureKind::ConstructionAxis { def } => {
+            for r in def.refs_mut() {
+                r.name_picks(&st);
+            }
+        }
+        FeatureKind::ConstructionPoint { def } => {
+            for r in def.refs_mut() {
+                r.name_picks(&st);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
@@ -1306,6 +1338,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if world {
         super::component::to_active_frame(s, &mut kind);
     }
+    name_construction_picks(s, &mut kind)?;
     super::component::pin_picked_placements(s, &mut kind);
     in_design_units(s, &mut kind);
     // Profiles picked by index are kept by the curves around them: a recompute can renumber a
@@ -6175,7 +6208,7 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
     // Through a point, or at a distance along the base's normal.
     let through = match p.get("through").filter(|t| !t.is_null()) {
         Some(_) if p.get("offset").is_some_and(|o| !o.is_null()) => return Err(bad(cmd, "give `offset` or `through`, not both")),
-        Some(t) => Some(super::construct::geo(s, Some(t), cmd, "through")?),
+        Some(t) => Some(super::construct::geo_unnamed(s, Some(t), cmd, "through")?),
         None => None,
     };
     let distance = match &through {
@@ -6237,7 +6270,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     let (axis_origin, axis_dir, line, axis_feature) = if sketch_line {
         // A sketch line with a base plane (#28545): the base turns about the line, and the line
         // is kept as the reference, so the plane moves when the sketch does.
-        let line = super::construct::geo(s, p.get("axis"), cmd, "axis")?;
+        let line = super::construct::geo_unnamed(s, p.get("axis"), cmd, "axis")?;
         let (origin, dir) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &*s.world_state()?, &line, 0)
             .map_err(|e: solidcraft_doc::DocError| bad(cmd, format!("`axis`: {e}")))?;
         (solidcraft_doc::point_expr(origin), dir, Some(line), None)
@@ -6256,7 +6289,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let pivot = match p.get("pivot").filter(|t| !t.is_null()) {
         Some(_) if !direction_only => return Err(bad(cmd, "`pivot` needs `direction_only`: true")),
-        Some(t) => Some(Box::new(super::construct::geo(s, Some(t), cmd, "pivot")?)),
+        Some(t) => Some(Box::new(super::construct::geo_unnamed(s, Some(t), cmd, "pivot")?)),
         None => None,
     };
     if p.get("through_axis").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
@@ -6297,10 +6330,15 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     // A planar body face: attached exactly, as a sketch on that face is, so the plane follows it.
     if base.get("face").is_some() {
         let face = base;
-        let base = super::sketch::face::capture(s, face, cmd)?;
-        super::sketch::face::capture_positions(s, &base)?;
-        // The capture is already in the authoring frame.
-        return add_feature_in(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) }, false);
+        let captured = super::sketch::face::capture(s, face, cmd)?;
+        super::sketch::face::capture_positions(s, &captured)?;
+        let mut kind = FeatureKind::ConstructionPlane { plane: at_angle(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }) };
+        super::component::to_active_frame(s, &mut kind);
+        if let FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { base, .. } } = &mut kind {
+            **base = captured;
+        }
+        // The capture is already in the authoring frame; the axis and pivot were world geometry.
+        return add_feature_in(s, p, kind, false);
     }
     let base = plane_param(s, Some(base), cmd)?;
     add_feature(s, p, FeatureKind::ConstructionPlane { plane: at_angle(base) })

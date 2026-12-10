@@ -2671,3 +2671,150 @@ fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
     assert!(error.contains("the edge is not circular"), "{error}");
     assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }
+
+/// #30211: in a moved component (or from the root onto a moved component), construction points,
+/// axes and planes name their picked edges and faces after moving into the authoring frame, so
+/// they attach to the picked cylinder rather than another cylinder sitting at those coordinates
+/// unmoved.
+#[test]
+fn constructions_made_in_a_moved_component_attach_to_the_picked_body_not_the_unmoved_one() {
+    use solidcraft_doc::FeatureKind;
+    use solidcraft_doc::PlaneRef;
+    use solidcraft_doc::construct::{AxisDef, GeoRef, PointDef};
+
+    for capture in [false, true] {
+        for in_root in [false, true] {
+            let mut s = crate::session();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "capture": capture}));
+            // First cylinder stands at local x = 10 (world x = 110), second at local x = 110 (world x = 210).
+            run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10, "body_name": "First"}));
+            run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10, "body_name": "Second"}));
+            if in_root {
+                if !capture {
+                    run(&mut s, "component.capture_position", json!({}));
+                }
+                run(&mut s, "component.activate", json!({"component": "root"}));
+            }
+            let first_side = {
+                let st = s.world_state().unwrap();
+                assert!(st.body("First").is_some());
+                solidcraft_doc::naming::face_names_at(&st, &[Vec3::new(115.0, 0.0, 5.0)])[0].clone()
+            };
+            assert!(!first_side.is_empty());
+
+            let pt_id = run(&mut s, "construct.point.center", json!({"of": {"edge": [115, 0, 10]}, "name": "Rim"}))["feature"].as_u64().unwrap();
+            let ax_id =
+                run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [115, 0, 5]}, "name": "CylAx"}))["feature"].as_u64().unwrap();
+            let pl_id = run(&mut s, "construct.plane.tangent", json!({"face": {"face": [115, 0, 5]}, "name": "Tan"}))["feature"].as_u64().unwrap();
+
+            assert!(near(point(&s, "Rim"), Vec3::new(110.0, 0.0, 10.0)), "capture={capture} in_root={in_root}: {:?}", point(&s, "Rim"));
+            let (o, d) = axis(&s, "CylAx");
+            assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 5.0)), "capture={capture} in_root={in_root}: {o:?} {d:?}");
+            let tan = plane(&s, "Tan");
+            assert!(
+                on_plane(&tan, Vec3::new(115.0, 0.0, 5.0)) && (tan.normal().x.abs() - 1.0).abs() < 1e-6,
+                "capture={capture} in_root={in_root}: {tan:?}"
+            );
+
+            // Check that the saved persistent names belong to First (not Second).
+            let FeatureKind::ConstructionPoint { def: PointDef::Center { of } } = &s.doc.feature(pt_id).unwrap().kind else {
+                panic!("not a center point");
+            };
+            let GeoRef::Edge { name: edge_name, .. } = of else { panic!("not an edge ref: {of:?}") };
+            assert!(edge_name.as_ref().is_some_and(|n| n.contains(&first_side)), "expected {first_side} in {edge_name:?}");
+
+            let FeatureKind::ConstructionAxis { def: AxisDef::ThroughFace { face: ax_face } } = &s.doc.feature(ax_id).unwrap().kind else {
+                panic!("not a through-face axis");
+            };
+            let GeoRef::Face { name: ax_name, .. } = ax_face else { panic!("not a face ref: {ax_face:?}") };
+            assert_eq!(ax_name.as_deref(), Some(first_side.as_str()));
+
+            let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face: pl_face, .. } } = &s.doc.feature(pl_id).unwrap().kind else {
+                panic!("not a tangent plane");
+            };
+            let GeoRef::Face { name: pl_name, .. } = pl_face.as_ref() else { panic!("not a face ref: {pl_face:?}") };
+            assert_eq!(pl_name.as_deref(), Some(first_side.as_str()));
+        }
+    }
+}
+
+/// #30211: editing a construction point, axis or plane in a moved component (`timeline.redefine`)
+/// maps world picks into the authoring frame before naming them, and names them against the body
+/// shown there rather than another body sitting at the world coordinates unmoved.
+#[test]
+fn editing_constructions_in_a_moved_component_attaches_to_the_picked_body() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    // First cylinder at local x = 10 (world 110), second at local x = 110 (world 210), third away at (50, 50).
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10, "body_name": "First"}));
+    run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10, "body_name": "Second"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 0], "radius": 3, "height": 10, "body_name": "Third"}));
+    // Also two boxes at local x = 0..20 (world 100..120) and local x = 100..120 (world 200..220) for edge/face edits.
+    run(&mut s, "solid.box", json!({"corner": [100, 20, 0], "length": 20, "width": 10, "height": 10, "body_name": "BoxA"}));
+    run(&mut s, "solid.box", json!({"corner": [200, 20, 0], "length": 20, "width": 10, "height": 10, "body_name": "BoxB"}));
+
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [53, 50, 10]}, "name": "Hub"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [53, 50, 5]}, "name": "Spindle"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [53, 50, 5]}, "name": "Tan"}));
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [50, 50, 0]}, "b": {"point": [51, 50, 0]}, "c": {"point": [50, 51, 0]}, "name": "Tri"}),
+    );
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"edge": [210, 20, 10]}, "point": {"point": [200, 20, 10]}, "name": "Sq"}));
+    run(&mut s, "construct.plane.midplane", json!({"a": {"face": [200, 25, 5]}, "b": {"face": [220, 25, 5]}, "name": "Mid"}));
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [210, 20, 10]}, "t": 0.5, "name": "Mark"}));
+    run(&mut s, "construct.plane.along_path", json!({"path": {"edge": [210, 20, 10]}, "t": 0.5, "name": "Slice"}));
+
+    // Edit from the root as a user dialog or timeline.redefine call would.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Hub", "command": "construct.point.center", "params": {"of": {"edge": [115, 0, 10]}}}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Spindle", "command": "construct.axis.through_cylinder", "params": {"face": {"face": [115, 0, 5]}}}),
+    );
+    run(&mut s, "timeline.redefine", json!({"feature": "Tan", "command": "construct.plane.tangent", "params": {"face": {"face": [115, 0, 5]}}}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Tri", "command": "construct.plane.three_points", "params": {"a": {"vertex": [100, 20, 10]}, "b": {"vertex": [120, 20, 10]}, "c": {"vertex": [100, 30, 10]}}}),
+    );
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Sq", "command": "construct.plane.square_to_line", "params": {"line": {"edge": [110, 20, 10]}, "point": {"vertex": [100, 20, 10]}}}),
+    );
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Mid", "command": "construct.plane.midplane", "params": {"a": {"face": [100, 25, 5]}, "b": {"face": [120, 25, 5]}}}),
+    );
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.along_path", "params": {"path": {"edge": [110, 20, 10]}, "t": 0.5}}),
+    );
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Slice", "command": "construct.plane.along_path", "params": {"path": {"edge": [110, 20, 10]}, "t": 0.5}}),
+    );
+
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "Hub: {:?}", point(&s, "Hub"));
+    let (o, d) = axis(&s, "Spindle");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 5.0)), "Spindle: {o:?} {d:?}");
+    let tan = plane(&s, "Tan");
+    assert!(on_plane(&tan, Vec3::new(115.0, 0.0, 5.0)) && (tan.normal().x.abs() - 1.0).abs() < 1e-6, "Tan: {tan:?}");
+    let tri = plane(&s, "Tri");
+    assert!(on_plane(&tri, Vec3::new(110.0, 25.0, 10.0)) && (tri.normal().z.abs() - 1.0).abs() < 1e-6, "Tri: {tri:?}");
+    let sq = plane(&s, "Sq");
+    assert!(on_plane(&sq, Vec3::new(100.0, 20.0, 10.0)) && (sq.normal().x.abs() - 1.0).abs() < 1e-6, "Sq: {sq:?}");
+    let mid = plane(&s, "Mid");
+    assert!(on_plane(&mid, Vec3::new(110.0, 25.0, 5.0)) && (mid.normal().x.abs() - 1.0).abs() < 1e-6, "Mid: {mid:?}");
+    assert!(near(point(&s, "Mark"), Vec3::new(110.0, 20.0, 10.0)), "Mark: {:?}", point(&s, "Mark"));
+    let slice = plane(&s, "Slice");
+    assert!(on_plane(&slice, Vec3::new(110.0, 20.0, 10.0)) && (slice.normal().x.abs() - 1.0).abs() < 1e-6, "Slice: {slice:?}");
+}
