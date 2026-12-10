@@ -29,7 +29,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Upstream PR | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|
-| _None yet_ | — | — | — | — | Synced to upstream `8e1641c34c` |
+| [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) | perf(ui): previews and joint marks make no mesh of the placed parts they leave alone | #19 | merged | 2026-12-10 | Skips meshing unaffected placed parts during command previews and assembly joint-mark clicks (`crates/ui-egui/src/{dialogs_assembly,extrude_preview,preview}.rs`) + scale/placement/joint tests |
 
 ## Addressed Issues (Fork & Upstream)
 
@@ -52,6 +52,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-10 — PR Harvest (`#30253`):** Cherry-picked [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) (`perf(ui): previews and joint marks make no mesh of the placed parts they leave alone`) onto `harvest/upstream-pr-30253` and opened PR #19.
 - **2026-12-10 — Upstream Sync (`8e1641c34c`):** Merged `upstream/main` (`56e72183d5` -> `8e1641c34c`, +840 commits); integrated fork `NameRows`/`BeforeSections` (`#29701`) with upstream Keep Removed Material (`#29393`) and Wedge primitive (`#29894`) in `crates/ui-egui/src/dialogs_dense.rs`, merged `surface.thicken` params in `crates/engine/src/cmd/surface.rs`, and removed the temporary `offset_rows_keep_mains_facts` skip from `.github/workflows/fork-x2w-ci.yml` now that upstream `#29921` (`fea961daab`) landed.
 - **2026-12-10 — PR Rescue (`#29701`):** Rebased PR #14 ([tangency-labs/solidcraft#29701](https://github.com/tangency-labs/solidcraft/issues/29701)) onto `main` after #15 and #16, preserving `New Component` row wiring in `Kind::BoundaryFill`, `Kind::Pipe`, `Surf::Thicken`, and `Kind::Extrude` alongside `BeforeSections`/`NameRows`.
 - **2026-12-10 — Self-Heal & PR Rescue (`#29702`):** Merged upstream sync PR #15 (`56e72183d5` + `x2w` CI fixes), disabled 4 re-enabled upstream workflows (`CI`, `Kernel speed nightly`, `Release`, `SolidCore nightly`) and cancelled stray `CI` run, closed superseded PRs #6 (`#28549`) and #11 (`#29215`), and rebased PR #16 ([tangency-labs/solidcraft#29702](https://github.com/tangency-labs/solidcraft/issues/29702)) onto `main`.
