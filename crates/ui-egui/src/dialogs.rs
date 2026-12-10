@@ -7725,10 +7725,13 @@ pub fn cancel(app: &mut SolveApp) {
         }
         app.dialog = Some(d);
     }
-    if let Some(d) = app.dialog.take()
-        && let Some((_, marker)) = d.editing
-    {
-        restore_editing(app, marker);
+    if let Some(d) = app.dialog.take() {
+        if let Some((_, marker)) = d.editing {
+            restore_editing(app, marker);
+        }
+        if matches!(d.kind, Kind::PluginPick { .. }) {
+            crate::plugin_menu::stop_picking(app, d);
+        }
     }
     app.editing_state = None;
 }

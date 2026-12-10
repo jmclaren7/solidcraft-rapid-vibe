@@ -2554,6 +2554,9 @@ impl SolveApp {
                     forms_prototype::opened(self);
                 }
             }
+            if matches!(id, "sketch.create3d" | "drawing.sketch.create" | "drawing.sheet_sketch") {
+                let _ = plugin_menu::sync_sketch_aside(self);
+            }
             match id {
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
@@ -2561,8 +2564,12 @@ impl SolveApp {
                     let before = self.settled_cam();
                     let named = std::mem::take(&mut self.sketch_view_named);
                     self.open_sketch_camera(before, named);
+                    let _ = plugin_menu::sync_sketch_aside(self);
                 }
-                "sketch.finish" | "sketch.cancel" => self.sketch_closed(v.get("sketch").and_then(Value::as_u64), id == "sketch.finish"),
+                "sketch.finish" | "sketch.cancel" => {
+                    self.sketch_closed(v.get("sketch").and_then(Value::as_u64), id == "sketch.finish");
+                    let _ = plugin_menu::sync_sketch_aside(self);
+                }
                 // The sketch being edited has all new contents: a tool's picks named the old ones.
                 "sketch.replace" if v.get("sketch_id").and_then(Value::as_u64).is_some_and(|id| self.session.active_sketch == Some(id)) => {
                     if let Some(tool) = self.tool.as_mut() {
@@ -2989,6 +2996,7 @@ impl SolveApp {
                     // applying cancellation hooks (such as restoring its timeline marker).
                     self.dialog = None;
                     self.inline_sketch = None;
+                    plugin_menu::document_replaced(self);
                     self.applying = None;
                     self.editing_state = None;
                     self.pending_feature_edit = None;
@@ -4086,8 +4094,19 @@ impl SolveApp {
             if d.wants_picks() && self.session.has_selection() {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
+            let sketch = matches!(d.kind, dialogs::Kind::Sketch);
+            if sketch {
+                plugin_menu::park_picking_for_sketch(self);
+            } else if self.dialog.as_ref().is_some_and(|prev| matches!(prev.kind, dialogs::Kind::PluginPick { .. }))
+                && let Some(prev) = self.dialog.take()
+            {
+                plugin_menu::stop_picking(self, prev);
+            }
             self.view_windows.start_tool_panel(self.docs.current_tab());
             self.dialog = Some(d);
+            if sketch {
+                let _ = plugin_menu::sync_sketch_aside(self);
+            }
             return;
         }
         // 3D Sketch has no plane to pick (#19426): the sketch opens at once with 3D Line running
@@ -4223,8 +4242,19 @@ impl SolveApp {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
             let extrude = matches!(d.kind, dialogs::Kind::Extrude { .. });
+            let sketch = matches!(d.kind, dialogs::Kind::Sketch);
+            if sketch {
+                plugin_menu::park_picking_for_sketch(self);
+            } else if self.dialog.as_ref().is_some_and(|prev| matches!(prev.kind, dialogs::Kind::PluginPick { .. }))
+                && let Some(prev) = self.dialog.take()
+            {
+                plugin_menu::stop_picking(self, prev);
+            }
             self.view_windows.start_tool_panel(self.docs.current_tab());
             self.dialog = Some(d);
+            if sketch {
+                let _ = plugin_menu::sync_sketch_aside(self);
+            }
             if extrude {
                 self.turn_for_extrude();
             }
@@ -4530,10 +4560,12 @@ impl SolveApp {
         let before = self.settled_cam();
         let context = (self.session.active_component, self.session.active_occurrence_path.clone());
         self.tool = None;
+        plugin_menu::park_picking_for_sketch(self);
         self.dialog = None;
         activate(self);
         if self.run("sketch.edit", json!({ "sketch": id, "restore_marker": marker, "view": view })).is_err() {
             self.restore_component(context.0, context.1);
+            let _ = plugin_menu::sync_sketch_aside(self);
             return;
         }
         // `sketch.edit` itself activates the component a face-attached sketch was drawn in.
