@@ -897,538 +897,774 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
-    match &mut d.kind {
-        Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
-        Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
-        Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
-        Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
-        Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
-        Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::Package(f) => crate::dialogs_package::rows(host, f),
-        Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
-        Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
-        Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
-        Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
-        Kind::Gear(g) => crate::dialogs_gear::rows(host, g),
-        Kind::ShaftSpline(k) => {
-            // A face taken by a row it does not belong in goes to its own row (a bore out of Shaft, a shaft out
-            // of Bore, a start face out of a round face's row). After any change of the picks the row that
-            // waits next takes the next click: the face a picked part's teeth start from, before any other
-            // free row.
-            if crate::dialogs_shaft_spline::sort_picks(app, k, &mut d.inputs).is_some()
-                && let Some(next) = crate::dialogs_shaft_spline::next_pick(&d.inputs)
-            {
-                d.active = next;
-            }
-            enter |= crate::dialogs_shaft_spline::rows(app, host, k, &d.inputs)
-        }
-        Kind::InsertDesign(f) => crate::dialogs_insert_design::rows(host, f),
-        Kind::Sketch => {
-            let edge_on = edge_on_origin_planes(&app.cam);
-            if !edge_on.is_empty() {
-                let text = tr!("sketch_panel.edge_on_hint", planes = &edge_on.join(", "));
-                render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
-            }
-            if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
-                render(
-                    host,
-                    [crate::tool_form::Field::hint(
-                        "attachment",
-                        tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),
-                    )],
-                );
-                // What the button does, said plainly: the sketch is made on the face's plane as it is
-                // now, and does not follow later edits of the face (#16523).
-                render(host, [crate::tool_form::Field::hint("fixed_plane_explanation", tr!("ui.sketch_use_fixed_plane_explained"))]);
-                let mut use_fixed = false;
-                render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-                if use_fixed {
-                    d.extra.insert("fixed_plane".into(), json!(true));
+    let mut name_rows = NameRows::new(d);
+    {
+        let host = &mut BeforeSections::new(host, &mut name_rows);
+        match &mut d.kind {
+            Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
+            Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
+            Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
+            Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
+            Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
+            Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
+            Kind::Package(f) => crate::dialogs_package::rows(host, f),
+            Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
+            Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
+            Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
+            Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
+            Kind::Gear(g) => crate::dialogs_gear::rows(host, g),
+            Kind::ShaftSpline(k) => {
+                // A face taken by a row it does not belong in goes to its own row (a bore out of Shaft, a shaft out
+                // of Bore, a start face out of a round face's row). After any change of the picks the row that
+                // waits next takes the next click: the face a picked part's teeth start from, before any other
+                // free row.
+                if crate::dialogs_shaft_spline::sort_picks(app, k, &mut d.inputs).is_some()
+                    && let Some(next) = crate::dialogs_shaft_spline::next_pick(&d.inputs)
+                {
+                    d.active = next;
                 }
+                enter |= crate::dialogs_shaft_spline::rows(app, host, k, &d.inputs)
             }
-        }
-        Kind::SketchIntersect { bodies, projection_link, construction } | Kind::SketchProject { bodies, projection_link, construction } => {
-            let Some(input) = d.inputs.first_mut() else { return enter };
-            let project = project_tool;
-            let mut selected = usize::from(*bodies);
-            let mut fields = Vec::new();
-            fields.extend([
-                Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
-                Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
-                Field::toggle("construction", tr!("ui.construction"), construction),
-            ]);
-            render(host, fields);
-            if *bodies != (selected == 1) {
-                *bodies = selected == 1;
-                // Swap the complete role, including chain history. Only the visible role feeds the command.
-                let alternate = d.projection_alternate.get_or_insert_with(|| {
-                    let accept = if *bodies {
-                        BODIES
-                    } else if project {
-                        super::PROJECT_GEOMETRY
-                    } else {
-                        super::INTERSECT_GEOMETRY
-                    };
-                    let slot = SelInput::new(input.label, accept, true);
-                    Box::new(if project && !*bodies { slot.chains() } else { slot })
-                });
-                std::mem::swap(input, alternate);
-            }
-        }
-        Kind::SketchModify(k) => {
-            let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
-            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
-        }
-        Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
-        Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
-        Kind::EditParam { name, expr } => {
-            enter |= render(
-                host,
-                [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
-            );
-        }
-        Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
-            let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            let old_name = name.clone();
-            let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
-            let mode = if two_sided(*direction) { 1 } else { usize::from(*direction == 2) * 2 };
-            let mut new_mode = mode;
-            let to_next = d.extra.get("to_next").and_then(Value::as_bool).unwrap_or(false);
-            let old_extent = if to_object_on(&d.inputs) {
-                1
-            } else if to_next {
-                3
-            } else {
-                usize::from(*all) * 2
-            };
-            let mut extent = old_extent;
-            let mut picked_extent = false;
-            enter |= render(
-                host,
-                [
-                    Field::text("name", "Name", &mut name, ""),
-                    Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
-                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
-                        .reveals(&[TO_OBJECT]),
-                ],
-            );
-            if name != old_name {
-                d.extra.insert("name".into(), json!(name));
-            }
-            if mode != new_mode {
-                *direction = match new_mode {
-                    1 if reversed => TWO_SIDES_REVERSED,
-                    1 => TWO_SIDES,
-                    2 => 2,
-                    _ => usize::from(reversed),
-                };
-                d.extra.insert("convention".into(), json!(solidcraft_engine::doc::ExtrudeConvention::TotalDistance));
-                smart.manual_dir = true;
-                *auto_op = false;
-            }
-            *all = extent == 2;
-            // To Next: each part of the profile runs on to the first face of a body in its way.
-            if extent == 3 {
-                d.extra.insert("to_next".into(), json!(true));
-            } else {
-                d.extra.remove("to_next");
-            }
-            d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
-            if picked_extent
-                && extent == 1
-                && let Some(at) = d.inputs.iter().position(|i| i.label == TO_OBJECT)
-            {
-                d.active = at;
-            }
-            match extent {
-                0 => enter |= render(host, [Field::expr("distance", "Distance", distance, "")]),
-                1 => {
-                    let before = d.extra.get("extend_to_face").and_then(Value::as_bool).unwrap_or(false);
-                    let mut extend = before;
-                    enter |= render(
+            Kind::InsertDesign(f) => crate::dialogs_insert_design::rows(host, f),
+            Kind::Sketch => {
+                let edge_on = edge_on_origin_planes(&app.cam);
+                if !edge_on.is_empty() {
+                    let text = tr!("sketch_panel.edge_on_hint", planes = &edge_on.join(", "));
+                    render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
+                }
+                if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
+                    render(
                         host,
-                        [
-                            Field::expr("to_offset", "To Offset", to_offset, ""),
-                            Field::toggle("extend_to_face", "ui.extend_to_face", &mut extend).with_help(tr!("ui.extrude_extend_to_face_tip")),
-                        ],
+                        [crate::tool_form::Field::hint(
+                            "attachment",
+                            tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),
+                        )],
                     );
-                    if before != extend {
-                        d.extra.insert("extend_to_face".into(), json!(extend));
+                    // What the button does, said plainly: the sketch is made on the face's plane as it is
+                    // now, and does not follow later edits of the face (#16523).
+                    render(host, [crate::tool_form::Field::hint("fixed_plane_explanation", tr!("ui.sketch_use_fixed_plane_explained"))]);
+                    let mut use_fixed = false;
+                    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+                    if use_fixed {
+                        d.extra.insert("fixed_plane".into(), json!(true));
                     }
                 }
-                _ => {}
             }
-            if old_extent == 1 && extent != 1 {
-                d.mode_drafts.extend_to_face = d.extra.remove("extend_to_face");
-            } else if old_extent != 1
-                && extent == 1
-                && let Some(extend) = d.mode_drafts.extend_to_face.take()
-            {
-                d.extra.insert("extend_to_face".into(), extend);
-            }
-            if mode != new_mode && mode == 1 {
-                d.mode_drafts.second_to_object = object_on(&d.inputs, TO_OBJECT2);
-            }
-            if two_sided(*direction) {
-                if mode != new_mode && d.mode_drafts.second_to_object {
-                    d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
-                }
-                let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
-                render(
-                    host,
-                    [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"]).reveals(&[TO_OBJECT2])],
-                );
-                *all2 = extent2 == 2;
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
-                match extent2 {
-                    0 => enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]),
-                    1 => enter |= render(host, [Field::expr("to_offset2", "ui.extrude_to_offset_2", to_offset2, "")]),
-                    _ => {}
-                }
-            } else {
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
-            }
-            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
-                *auto_op = false;
-                smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
-            }
-            // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
-            // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
-            if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
-                *auto_op = false;
-            }
-            enter |= crate::dialogs_new_component::name_row(d, host);
-            // Reborrow the draft after the host has presented the pick role. The shared
-            // Field renderer keys Options and Advanced independently of conditional picks.
-            let Kind::Extrude {
-                direction,
-                auto_op,
-                smart,
-                taper,
-                taper_present,
-                taper2,
-                all2,
-                start,
-                offset_start,
-                symmetric_offset,
-                thin,
-                wall,
-                wall_side,
-                wall2,
-                ..
-            } = &mut d.kind
-            else {
-                return enter;
-            };
-
-            let was_thin = *thin;
-            let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
-            let mut reverse = was_reversed;
-            let second_wall = *wall_side == 3;
-            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin)];
-            if *direction != 2 {
-                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse));
-            }
-            if was_thin {
-                options.extend([
-                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS),
-                    Field::positive("wall", "Wall Thickness", wall, ""),
+            Kind::SketchIntersect { bodies, projection_link, construction } | Kind::SketchProject { bodies, projection_link, construction } => {
+                let Some(input) = d.inputs.first_mut() else { return enter };
+                let project = project_tool;
+                let mut selected = usize::from(*bodies);
+                let mut fields = Vec::new();
+                fields.extend([
+                    Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
+                    Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
+                    Field::toggle("construction", tr!("ui.construction"), construction),
                 ]);
-                if second_wall {
-                    options.push(Field::positive("wall2", "Thickness Outside", wall2, ""));
-                }
-            }
-            enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
-            if was_reversed != reverse {
-                *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
-                smart.manual_dir = true;
-                *auto_op = false;
-            }
-            if was_thin != *thin {
-                set_thin(&mut d.inputs, *thin);
-                if *thin {
-                    let curves = std::mem::take(&mut smart.thin_preselection);
-                    // An automatic profile is provisional. A profile the user picked or
-                    // cleared after opening takes priority over the opening curves.
-                    if !curves.is_empty()
-                        && !d.profile_selection_changed
-                        && let Some(input) = d.inputs.first_mut()
-                    {
-                        input.items = curves;
-                    }
-                }
-            }
-            let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
-            let mut start_mode = old_start;
-            let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
-            let mut fields =
-                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
-            if old_start != 0 {
-                fields.push(Field::expr("start_offset", "Offset", start, ""));
-            }
-            let symmetric = *symmetric_offset;
-            if *direction == 2 && old_start == 1 {
-                fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
-            }
-            let first = taper.clone();
-            let step_first = |text: &str, delta| angle_step(text, delta, 1.0, None);
-            let step_second = |text: &str, delta| angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None);
-            if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1 deg", &step_first));
-                if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
-                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1 deg", &step_second));
-                }
-            }
-            enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
-            if *taper != first {
-                *taper_present = !taper.trim().is_empty();
-            }
-            if start_mode != old_start {
-                *offset_start = start_mode == 1;
-                d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
-                d.mode_drafts.start_offsets[old_start] = std::mem::take(start);
-                *start = std::mem::take(&mut d.mode_drafts.start_offsets[start_mode]);
-                if start_mode == 1 && start.is_empty() {
-                    *start = length_default(&app.session, "5");
-                }
-            }
-        }
-        Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
-            if *chamfer {
-                render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
-            }
-            let mut rtype = fillet_type(&d.extra);
-            if !*chamfer {
-                let previous = rtype;
-                // The Type row lists the section types; how a constant round meets its faces,
-                // tangent (the circular round) or curvature continuous, is the Continuity row's.
-                let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
-                let mut shown = shown_fillet_type(rtype);
-                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
-                let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
-                if picked != shown_type_index(rtype) {
-                    rtype = picked;
-                }
-                if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
-                    let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
-                    let note = tr!("ui.fillet_continuity_curvature_note");
-                    let levels = fillet_levels(level);
-                    let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
-                        render(host, [field])
+                render(host, fields);
+                if *bodies != (selected == 1) {
+                    *bodies = selected == 1;
+                    // Swap the complete role, including chain history. Only the visible role feeds the command.
+                    let alternate = d.projection_alternate.get_or_insert_with(|| {
+                        let accept = if *bodies {
+                            BODIES
+                        } else if project {
+                            super::PROJECT_GEOMETRY
+                        } else {
+                            super::INTERSECT_GEOMETRY
+                        };
+                        let slot = SelInput::new(input.label, accept, true);
+                        Box::new(if project && !*bodies { slot.chains() } else { slot })
                     });
-                    rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
-                }
-                if previous != rtype {
-                    choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
+                    std::mem::swap(input, alternate);
                 }
             }
-            let two_distance_fillet = !*chamfer && rtype == 5;
-            let (size_key, size_label) = if *chamfer {
-                ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
-            } else {
-                match rtype {
-                    1 => ("chord_length", "Chord length"),
-                    2 => ("variable_start_radius", "Radius"),
-                    3 => ("equivalent_radius", "Equivalent Radius"),
-                    4 => ("spline_start_radius", "Radius"),
-                    5 => ("fillet_distance_1", "ui.distance_1"),
-                    _ => ("radius", "Radius"),
-                }
-            };
-            enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
-            // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
-            // the canvas box follow.
-            let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
-                fillet_fit_rows(app, host, &mut d.extra);
-                enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
-                fillet_turn_row(host, &mut d.extra);
+            Kind::SketchModify(k) => {
+                let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
+                enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
             }
-            if *chamfer && *ctype == 1 {
-                enter |= render(host, [Field::positive("distance_2", "Distance 2", distance2, "")]);
-                editing = host.value_has_focus().then_some(1usize).or(editing);
+            Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
+            Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
+            Kind::EditParam { name, expr } => {
+                enter |= render(
+                    host,
+                    [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
+                );
             }
-            if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
-                crate::canvas::note_chamfer_editing(&mut d.extra, k);
-            }
-            if two_distance_fillet {
-                enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
-                render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
-            }
-            if *chamfer && *ctype == 2 {
-                enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
-            }
-            if *chamfer && *ctype > 0 {
-                render(host, [Field::toggle("flip", "Flip", flip)]);
-            }
-            render(
-                host,
-                [Field::section(
-                    "fillet_options",
-                    "Options",
-                    true,
-                    vec![
-                        Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
-                            .with_help(tr!("ui.fillet_color_edges_tip")),
-                    ],
-                )],
-            );
-            if !*chamfer && matches!(rtype, 2 | 4) {
-                enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
-            }
-        }
-        Kind::PatternRect { .. } => {
-            enter |= pattern_direction_group(app, d, host, 0);
-            enter |= pattern_direction_group(app, d, host, 1);
-            pattern_join_option(host, d);
-            pattern_skip_group(app, d, host);
-        }
-        Kind::PatternCirc { count, angle } => {
-            enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            enter |= render(
-                host,
-                [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
-            );
-            solid_pattern_alignment_row(host, &mut d.extra, 0);
-            pattern_join_option(host, d);
-            pattern_skip_group(app, d, host);
-        }
-        Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
-            let doc = &app.session.doc;
-            let eval = |e: &str, k| doc.eval(e, k).ok();
-            use crate::dialogs_hole::Choice;
-            let preview = |choice| {
-                let (form, to_object) = hole_form.as_ref()?;
-                crate::dialogs_hole::preview_section(doc, form, *to_object, choice, &eval)
-            };
-            let mut extent = if to_object_on(&d.inputs) { 1 } else { usize::from(opts.all) * 2 };
-            let mut tap = if opts.tapped { 2 } else { usize::from(opts.clearance) };
-            let extent_preview = |i| preview(Choice::Extents(i));
-            let kind_preview = |i| preview(Choice::Type(i));
-            let tap_preview = |i| preview(Choice::Tap(i));
-            let mut all_points = d.extra.get("all_points").and_then(Value::as_bool).unwrap_or(false);
-            let mut flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
-            use crate::tool_form::Accessory::HoleChoices;
-            let extent_help = app.tr(crate::msg!("help.solid.hole"));
-            let mut fields = vec![
-                Field::accessory(
-                    "hole_ext",
-                    HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
-                )
-                .with_help(extent_help)
-                .reveals(&[TO_OBJECT]),
-            ];
-            if opts.multiple {
-                fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
-            }
-            fields.extend([
-                Field::accessory("hole_kind", HoleChoices { label: "Hole Type", selected: kind, options: &HOLE_LABELS, preview: &kind_preview }),
-                Field::accessory(
-                    "hole_tap",
-                    HoleChoices {
-                        label: "Hole Tap Type",
-                        selected: &mut tap,
-                        options: &["Simple", "ui.hole_clearance", "Tapped"],
-                        preview: &tap_preview,
-                    },
-                ),
-            ]);
-            render(host, fields);
-            opts.all = extent == 2;
-            d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
-            opts.clearance = tap == 1;
-            opts.tapped = tap == 2;
-            if opts.multiple {
-                for (key, value) in [("all_points", all_points), ("flip", flip)] {
-                    if value || d.extra.contains_key(key) {
-                        d.extra.insert(key.into(), json!(value));
-                    }
-                }
-            }
-            // A clearance hole for a bolt: its size and fit set the diameter (ISO 273).
-            if opts.clearance {
-                enter |= crate::dialogs_hole::clearance_rows(host, opts);
-                // A counterbore for a cap screw, a countersink for a countersunk one: the screw's
-                // head sets the recess (#12321, #17728).
-                match *kind {
-                    1 => crate::dialogs_hole::head_row(host, opts, 1, cb_diameter, cb_depth),
-                    2 => crate::dialogs_hole::head_row(host, opts, 2, cs_diameter, cs_angle),
-                    _ => {}
-                }
-            }
-            if opts.tapped {
-                enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
-                crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
-                render(
+            Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
+                let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                let old_name = name.clone();
+                let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
+                let mode = if two_sided(*direction) { 1 } else { usize::from(*direction == 2) * 2 };
+                let mut new_mode = mode;
+                let to_next = d.extra.get("to_next").and_then(Value::as_bool).unwrap_or(false);
+                let old_extent = if to_object_on(&d.inputs) {
+                    1
+                } else if to_next {
+                    3
+                } else {
+                    usize::from(*all) * 2
+                };
+                let mut extent = old_extent;
+                let mut picked_extent = false;
+                enter |= render(
                     host,
                     [
-                        Field::toggle("thread_full_depth", "Full thread depth", &mut opts.thread_full_depth),
-                        Field::toggle("modeled", "Modeled", &mut opts.modeled),
+                        Field::text("name", "Name", &mut name, ""),
+                        Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
+                        Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
+                            .reveals(&[TO_OBJECT]),
                     ],
                 );
-                // A modelled thread's inner end, towards the bottom, as the thread dialog's.
-                if opts.modeled {
-                    enter |= crate::dialogs_thread::end_rows(host, &mut opts.ease_out);
+                if name != old_name {
+                    d.extra.insert("name".into(), json!(name));
                 }
-                crate::dialogs_thread::hole_data_section(host, &app.session.doc, opts);
+                if mode != new_mode {
+                    *direction = match new_mode {
+                        1 if reversed => TWO_SIDES_REVERSED,
+                        1 => TWO_SIDES,
+                        2 => 2,
+                        _ => usize::from(reversed),
+                    };
+                    d.extra.insert("convention".into(), json!(solidcraft_engine::doc::ExtrudeConvention::TotalDistance));
+                    smart.manual_dir = true;
+                    *auto_op = false;
+                }
+                *all = extent == 2;
+                // To Next: each part of the profile runs on to the first face of a body in its way.
+                if extent == 3 {
+                    d.extra.insert("to_next".into(), json!(true));
+                } else {
+                    d.extra.remove("to_next");
+                }
+                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
+                if picked_extent
+                    && extent == 1
+                    && let Some(at) = d.inputs.iter().position(|i| i.label == TO_OBJECT)
+                {
+                    d.active = at;
+                }
+                match extent {
+                    0 => enter |= render(host, [Field::expr("distance", "Distance", distance, "")]),
+                    1 => {
+                        let before = d.extra.get("extend_to_face").and_then(Value::as_bool).unwrap_or(false);
+                        let mut extend = before;
+                        enter |= render(
+                            host,
+                            [
+                                Field::expr("to_offset", "To Offset", to_offset, ""),
+                                Field::toggle("extend_to_face", "ui.extend_to_face", &mut extend).with_help(tr!("ui.extrude_extend_to_face_tip")),
+                            ],
+                        );
+                        if before != extend {
+                            d.extra.insert("extend_to_face".into(), json!(extend));
+                        }
+                    }
+                    _ => {}
+                }
+                if old_extent == 1 && extent != 1 {
+                    d.mode_drafts.extend_to_face = d.extra.remove("extend_to_face");
+                } else if old_extent != 1
+                    && extent == 1
+                    && let Some(extend) = d.mode_drafts.extend_to_face.take()
+                {
+                    d.extra.insert("extend_to_face".into(), extend);
+                }
+                if mode != new_mode && mode == 1 {
+                    d.mode_drafts.second_to_object = object_on(&d.inputs, TO_OBJECT2);
+                }
+                if two_sided(*direction) {
+                    if mode != new_mode && d.mode_drafts.second_to_object {
+                        d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
+                    }
+                    let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
+                    render(
+                        host,
+                        [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"])
+                            .reveals(&[TO_OBJECT2])],
+                    );
+                    *all2 = extent2 == 2;
+                    d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
+                    match extent2 {
+                        0 => enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]),
+                        1 => enter |= render(host, [Field::expr("to_offset2", "ui.extrude_to_offset_2", to_offset2, "")]),
+                        _ => {}
+                    }
+                } else {
+                    d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
+                }
+                if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
+                    *auto_op = false;
+                    smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
+                }
+                // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
+                // choice by hand, so Extrude's automatic operation stops changing it.
+                super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
+                if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
+                    *auto_op = false;
+                }
+                enter |= crate::dialogs_new_component::name_row(d, host);
+                host.flush_name_rows(body_name_slot(&d.kind));
+                // Reborrow the draft after the host has presented the pick role. The shared
+                // Field renderer keys Options and Advanced independently of conditional picks.
+                let Kind::Extrude {
+                    direction,
+                    auto_op,
+                    smart,
+                    taper,
+                    taper_present,
+                    taper2,
+                    all2,
+                    start,
+                    offset_start,
+                    symmetric_offset,
+                    thin,
+                    wall,
+                    wall_side,
+                    wall2,
+                    ..
+                } = &mut d.kind
+                else {
+                    return enter;
+                };
+
+                let was_thin = *thin;
+                let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
+                let mut reverse = was_reversed;
+                let second_wall = *wall_side == 3;
+                let mut options = vec![Field::toggle("thin", "Thin Extrude", thin)];
+                if *direction != 2 {
+                    options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse));
+                }
+                if was_thin {
+                    options.extend([
+                        Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS),
+                        Field::positive("wall", "Wall Thickness", wall, ""),
+                    ]);
+                    if second_wall {
+                        options.push(Field::positive("wall2", "Thickness Outside", wall2, ""));
+                    }
+                }
+                enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
+                if was_reversed != reverse {
+                    *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
+                    smart.manual_dir = true;
+                    *auto_op = false;
+                }
+                if was_thin != *thin {
+                    set_thin(&mut d.inputs, *thin);
+                    if *thin {
+                        let curves = std::mem::take(&mut smart.thin_preselection);
+                        // An automatic profile is provisional. A profile the user picked or
+                        // cleared after opening takes priority over the opening curves.
+                        if !curves.is_empty()
+                            && !d.profile_selection_changed
+                            && let Some(input) = d.inputs.first_mut()
+                        {
+                            input.items = curves;
+                        }
+                    }
+                }
+                let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
+                let mut start_mode = old_start;
+                let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
+                let mut fields =
+                    vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
+                if old_start != 0 {
+                    fields.push(Field::expr("start_offset", "Offset", start, ""));
+                }
+                let symmetric = *symmetric_offset;
+                if *direction == 2 && old_start == 1 {
+                    fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
+                }
+                let first = taper.clone();
+                let step_first = |text: &str, delta| angle_step(text, delta, 1.0, None);
+                let step_second = |text: &str, delta| angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None);
+                if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
+                    fields.push(Field::step("taper", "Taper Angle", taper, "", "1 deg", &step_first));
+                    if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
+                        fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1 deg", &step_second));
+                    }
+                }
+                enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
+                if *taper != first {
+                    *taper_present = !taper.trim().is_empty();
+                }
+                if start_mode != old_start {
+                    *offset_start = start_mode == 1;
+                    d.mode_drafts.object(&mut d.inputs, &mut d.active, FROM_OBJECT, start_mode == 2);
+                    d.mode_drafts.start_offsets[old_start] = std::mem::take(start);
+                    *start = std::mem::take(&mut d.mode_drafts.start_offsets[start_mode]);
+                    if start_mode == 1 && start.is_empty() {
+                        *start = length_default(&app.session, "5");
+                    }
+                }
             }
-            // Through all, the tip lies past the part.
-            if !opts.all {
-                let mut tip = usize::from(opts.angled);
-                let tip_preview = |i| preview(Choice::Angled(i == 1));
+            Kind::Fillet { radius, chamfer, chain, ctype, distance2, angle, flip, setback } => {
+                if *chamfer {
+                    render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
+                }
+                let mut rtype = fillet_type(&d.extra);
+                if !*chamfer {
+                    let previous = rtype;
+                    // The Type row lists the section types; how a constant round meets its faces,
+                    // tangent (the circular round) or curvature continuous, is the Continuity row's.
+                    let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
+                    let mut shown = shown_fillet_type(rtype);
+                    render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                    let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
+                    if picked != shown_type_index(rtype) {
+                        rtype = picked;
+                    }
+                    if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
+                        let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
+                        let note = tr!("ui.fillet_continuity_curvature_note");
+                        let levels = fillet_levels(level);
+                        let help = crate::dialogs_surface::continuity_help(levels, Some(note));
+                        solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                            render(host, [field])
+                        });
+                        rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                    }
+                    if previous != rtype {
+                        choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
+                    }
+                }
+                let two_distance_fillet = !*chamfer && rtype == 5;
+                let (size_key, size_label) = if *chamfer {
+                    ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
+                } else {
+                    match rtype {
+                        1 => ("chord_length", "Chord length"),
+                        2 => ("variable_start_radius", "Radius"),
+                        3 => ("equivalent_radius", "Equivalent Radius"),
+                        4 => ("spline_start_radius", "Radius"),
+                        5 => ("fillet_distance_1", "ui.distance_1"),
+                        _ => ("radius", "Radius"),
+                    }
+                };
+                enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+                // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
+                // the canvas box follow.
+                let mut editing = host.value_has_focus().then_some(0usize);
+                if !*chamfer && rtype == 0 {
+                    fillet_fit_rows(app, host, &mut d.extra);
+                    enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
+                    fillet_turn_row(host, &mut d.extra);
+                }
+                if *chamfer && *ctype == 1 {
+                    enter |= render(host, [Field::positive("distance_2", "Distance 2", distance2, "")]);
+                    editing = host.value_has_focus().then_some(1usize).or(editing);
+                }
+                if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
+                    crate::canvas::note_chamfer_editing(&mut d.extra, k);
+                }
+                if two_distance_fillet {
+                    enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
+                    render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
+                }
+                if *chamfer && *ctype == 2 {
+                    enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
+                }
+                if *chamfer && *ctype > 0 {
+                    render(host, [Field::toggle("flip", "Flip", flip)]);
+                }
                 render(
                     host,
-                    [Field::accessory(
-                        "hole_tip",
-                        HoleChoices { label: "Drill Point", selected: &mut tip, options: &["Flat", "Angle"], preview: &tip_preview },
+                    [Field::section(
+                        "fillet_options",
+                        "Options",
+                        true,
+                        vec![
+                            Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
+                            Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
+                            Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
+                                .with_help(tr!("ui.fillet_color_edges_tip")),
+                        ],
                     )],
                 );
-                opts.angled = tip == 1;
+                if !*chamfer && matches!(rtype, 2 | 4) {
+                    enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
+                }
             }
-            // Counterbore only: the thickness of the layers a 3D printer bridges across its
-            // floor; empty for none.
-            if *kind == 1 {
-                enter |= render(host, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
+            Kind::PatternRect { .. } => {
+                enter |= pattern_direction_group(app, d, host, 0);
+                enter |= pattern_direction_group(app, d, host, 1);
+                pattern_join_option(host, d);
+                pattern_skip_group(app, d, host);
             }
-            // Countersink only: cylindrical access pocket above the cone; empty for none.
-            if *kind == 2 {
-                enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
+            Kind::PatternCirc { count, angle } => {
+                enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
+                enter |= render(
+                    host,
+                    [Field::step("total_angle", "Total angle", angle, "", "10 deg", &(|text, delta| angle_step(text, delta, 10.0, Some(360.0))))],
+                );
+                solid_pattern_alignment_row(host, &mut d.extra, 0);
+                pattern_join_option(host, d);
+                pattern_skip_group(app, d, host);
             }
-            // The section through the hole, each size beside its dimension (#2171).
-            let to_object = to_object_on(&d.inputs);
-            // A seat on the far side, where a hole that comes out of the part comes out (#17908);
-            // its sizes stand in the section below, at the bottom of the hole.
-            if crate::dialogs_hole::far_side_offered(opts, to_object) {
-                render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
+            Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
+                let doc = &app.session.doc;
+                let eval = |e: &str, k| doc.eval(e, k).ok();
+                use crate::dialogs_hole::Choice;
+                let preview = |choice| {
+                    let (form, to_object) = hole_form.as_ref()?;
+                    crate::dialogs_hole::preview_section(doc, form, *to_object, choice, &eval)
+                };
+                let mut extent = if to_object_on(&d.inputs) { 1 } else { usize::from(opts.all) * 2 };
+                let mut tap = if opts.tapped { 2 } else { usize::from(opts.clearance) };
+                let extent_preview = |i| preview(Choice::Extents(i));
+                let kind_preview = |i| preview(Choice::Type(i));
+                let tap_preview = |i| preview(Choice::Tap(i));
+                let mut all_points = d.extra.get("all_points").and_then(Value::as_bool).unwrap_or(false);
+                let mut flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
+                use crate::tool_form::Accessory::HoleChoices;
+                let extent_help = app.tr(crate::msg!("help.solid.hole"));
+                let mut fields = vec![
+                    Field::accessory(
+                        "hole_ext",
+                        HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
+                    )
+                    .with_help(extent_help)
+                    .reveals(&[TO_OBJECT]),
+                ];
+                if opts.multiple {
+                    fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
+                }
+                fields.extend([
+                    Field::accessory("hole_kind", HoleChoices { label: "Hole Type", selected: kind, options: &HOLE_LABELS, preview: &kind_preview }),
+                    Field::accessory(
+                        "hole_tap",
+                        HoleChoices {
+                            label: "Hole Tap Type",
+                            selected: &mut tap,
+                            options: &["Simple", "ui.hole_clearance", "Tapped"],
+                            preview: &tap_preview,
+                        },
+                    ),
+                ]);
+                render(host, fields);
+                opts.all = extent == 2;
+                d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
+                opts.clearance = tap == 1;
+                opts.tapped = tap == 2;
+                if opts.multiple {
+                    for (key, value) in [("all_points", all_points), ("flip", flip)] {
+                        if value || d.extra.contains_key(key) {
+                            d.extra.insert(key.into(), json!(value));
+                        }
+                    }
+                }
+                // A clearance hole for a bolt: its size and fit set the diameter (ISO 273).
+                if opts.clearance {
+                    enter |= crate::dialogs_hole::clearance_rows(host, opts);
+                    // A counterbore for a cap screw, a countersink for a countersunk one: the screw's
+                    // head sets the recess (#12321, #17728).
+                    match *kind {
+                        1 => crate::dialogs_hole::head_row(host, opts, 1, cb_diameter, cb_depth),
+                        2 => crate::dialogs_hole::head_row(host, opts, 2, cs_diameter, cs_angle),
+                        _ => {}
+                    }
+                }
+                if opts.tapped {
+                    enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
+                    crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
+                    render(
+                        host,
+                        [
+                            Field::toggle("thread_full_depth", "Full thread depth", &mut opts.thread_full_depth),
+                            Field::toggle("modeled", "Modeled", &mut opts.modeled),
+                        ],
+                    );
+                    // A modelled thread's inner end, towards the bottom, as the thread dialog's.
+                    if opts.modeled {
+                        enter |= crate::dialogs_thread::end_rows(host, &mut opts.ease_out);
+                    }
+                    crate::dialogs_thread::hole_data_section(host, &app.session.doc, opts);
+                }
+                // Through all, the tip lies past the part.
+                if !opts.all {
+                    let mut tip = usize::from(opts.angled);
+                    let tip_preview = |i| preview(Choice::Angled(i == 1));
+                    render(
+                        host,
+                        [Field::accessory(
+                            "hole_tip",
+                            HoleChoices { label: "Drill Point", selected: &mut tip, options: &["Flat", "Angle"], preview: &tip_preview },
+                        )],
+                    );
+                    opts.angled = tip == 1;
+                }
+                // Counterbore only: the thickness of the layers a 3D printer bridges across its
+                // floor; empty for none.
+                if *kind == 1 {
+                    enter |= render(host, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
+                }
+                // Countersink only: cylindrical access pocket above the cone; empty for none.
+                if *kind == 2 {
+                    enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
+                }
+                // The section through the hole, each size beside its dimension (#2171).
+                let to_object = to_object_on(&d.inputs);
+                // A seat on the far side, where a hole that comes out of the part comes out (#17908);
+                // its sizes stand in the section below, at the bottom of the hole.
+                if crate::dialogs_hole::far_side_offered(opts, to_object) {
+                    render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
+                }
+                enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
             }
-            enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            _ => enter |= additional_rows(app, d, host),
         }
-        _ => enter |= additional_rows(app, d, host),
     }
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
-    enter |= edit_name_row(d, host);
+    enter |= name_rows.finish(d, host);
     crate::hole_presets::options(app, host, d);
-    enter |= body_name_row(d, host);
     enter
 }
 
-// Endplate Connector shows the name under its Member Ends.
-pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
-    let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
-    if !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_)) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
-        let mut name = name.unwrap_or_default().to_string();
-        let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
-        d.extra.insert("feature_edit_name".into(), json!(name));
-        return enter;
+/// Name and Body Name rows held for placement right before any trailing sections (`Options`,
+/// `Advanced`, `Variable Radius`, ...), or at the end of a window without them.
+pub(super) struct NameRows {
+    show_edit_name: bool,
+    edit_name: String,
+    body_name: Option<bool>,
+    body_name_text: String,
+    emitted: bool,
+    enter: bool,
+}
+
+impl NameRows {
+    pub(super) fn new(d: &Dialog) -> Self {
+        let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
+        let show_edit_name =
+            !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_)) && (d.editing.is_some() && name.is_some() || names_when_new(d));
+        let edit_name = name.unwrap_or_default().to_string();
+        let body_name = body_name_slot(&d.kind);
+        let body_name_text = d.extra.get("body_name").and_then(Value::as_str).unwrap_or_default().to_string();
+        Self { show_edit_name, edit_name, body_name, body_name_text, emitted: false, enter: false }
     }
-    false
+
+    fn has_rows(&self) -> bool {
+        self.show_edit_name || self.body_name.is_some()
+    }
+
+    fn emit(&mut self, host: &mut impl ToolBody) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        if self.show_edit_name {
+            self.enter |= render(host, [Field::text("name", "Name", &mut self.edit_name, "")]);
+        }
+        if let Some(new_body) = self.body_name {
+            let enter =
+                render(host, [Field::text("body_name", "ui.body_name", &mut self.body_name_text, tr!("ui.body_name_hint")).enabled(new_body)]);
+            if new_body {
+                self.enter |= enter;
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+        if !self.emitted {
+            self.body_name = body_name_slot(&d.kind);
+            self.emit(host);
+        }
+        if self.show_edit_name {
+            d.extra.insert("feature_edit_name".into(), json!(self.edit_name));
+        }
+        if self.body_name == Some(true) {
+            if self.body_name_text.trim().is_empty() {
+                d.extra.remove("body_name");
+            } else {
+                d.extra.insert("body_name".into(), json!(self.body_name_text));
+            }
+        }
+        self.enter
+    }
+}
+
+fn is_trailing_section(field: &Field<'_>) -> bool {
+    matches!(field.element, crate::tool_form::Element::Section { .. }) && field.id != "thread_options"
+}
+
+pub(super) struct BeforeSections<'a, H> {
+    inner: &'a mut H,
+    names: &'a mut NameRows,
+}
+
+impl<'a, H: ToolBody> BeforeSections<'a, H> {
+    pub(super) fn new(inner: &'a mut H, names: &'a mut NameRows) -> Self {
+        Self { inner, names }
+    }
+
+    fn flush_name_rows(&mut self, body_name: Option<bool>) {
+        self.names.body_name = body_name;
+        self.names.emit(self.inner);
+    }
+}
+
+impl<H: ToolBody> ToolBody for BeforeSections<'_, H> {
+    fn picks(&mut self, picks: super::tool_body::Picks<'_>) {
+        self.inner.picks(picks);
+    }
+
+    fn fields(&mut self, fields: Vec<Field<'_>>) {
+        if !self.names.emitted
+            && self.names.has_rows()
+            && let Some(at) = fields.iter().position(is_trailing_section)
+        {
+            let mut iter = fields.into_iter();
+            let before: Vec<_> = iter.by_ref().take(at).collect();
+            let after: Vec<_> = iter.collect();
+            if !before.is_empty() {
+                self.inner.fields(before);
+            }
+            self.names.emit(self.inner);
+            self.inner.fields(after);
+            return;
+        }
+        self.inner.fields(fields);
+    }
+
+    fn show<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+        if !self.names.emitted && self.names.has_rows() {
+            let fields: Vec<_> = fields.into_iter().collect();
+            if let Some(at) = fields.iter().position(is_trailing_section) {
+                let mut iter = fields.into_iter();
+                let before: Vec<_> = iter.by_ref().take(at).collect();
+                let after: Vec<_> = iter.collect();
+                let mut enter = if before.is_empty() { false } else { self.inner.show(before) };
+                self.names.emit(self.inner);
+                enter |= self.inner.show(after);
+                return enter;
+            }
+            return self.inner.show(fields);
+        }
+        self.inner.show(fields)
+    }
+
+    fn expanded(&mut self, id: &str, label: &str, default_open: bool) -> bool {
+        if !self.names.emitted && self.names.has_rows() && matches!(id, "thread_ends" | "thread_data") {
+            self.names.emit(self.inner);
+        }
+        self.inner.expanded(id, label, default_open)
+    }
+
+    fn request_repaint(&self) {
+        self.inner.request_repaint();
+    }
+
+    fn request_frame_after(&self, delay: std::time::Duration) {
+        self.inner.request_frame_after(delay);
+    }
+
+    fn time_seconds(&self) -> f64 {
+        self.inner.time_seconds()
+    }
+
+    fn frame_delta_seconds(&self) -> f64 {
+        self.inner.frame_delta_seconds()
+    }
+
+    fn font_families(&self) -> Option<std::sync::Arc<Vec<String>>> {
+        self.inner.font_families()
+    }
+
+    fn hold_picks(&mut self, picks: super::PickSlots) -> Option<super::PickSlots> {
+        self.inner.hold_picks(picks)
+    }
+
+    fn release_picks(&mut self) -> Option<super::PickSlots> {
+        self.inner.release_picks()
+    }
+
+    fn hide_picks(&mut self, labels: &[&'static str]) {
+        self.inner.hide_picks(labels);
+    }
+
+    fn keyboard_elsewhere(&self) -> bool {
+        self.inner.keyboard_elsewhere()
+    }
+
+    fn advance_focus(&mut self, dialog: &Dialog) {
+        self.inner.advance_focus(dialog);
+    }
+
+    fn clear_focus(&mut self) {
+        self.inner.clear_focus();
+    }
+
+    fn value_has_focus(&self) -> bool {
+        self.inner.value_has_focus()
+    }
+
+    fn editing_value(&self, id: &str) -> bool {
+        self.inner.editing_value(id)
+    }
+
+    fn focus_last_value_if_no_canvas_boxes(&mut self, dialog: &mut Dialog) -> bool {
+        self.inner.focus_last_value_if_no_canvas_boxes(dialog)
+    }
+
+    fn fillet_setback_limit(&self, session: &Session, items: &[Sel], corners: &[Vec3], radius: f64) -> Option<f64> {
+        self.inner.fillet_setback_limit(session, items, corners, radius)
+    }
+
+    fn separator(&mut self) {
+        self.inner.separator();
+    }
+
+    fn highlighted<'a>(&mut self, name: &str, lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+        if lit { self.inner.highlighted(name, true, fields) } else { self.show(fields) }
+    }
+
+    fn shaft_figure(
+        &mut self,
+        target: &str,
+        preview: Option<&solidcraft_engine::cmd::SplinePreview>,
+        view: crate::tool_form::shaft_figure::View,
+        look: &crate::tool_form::shaft_figure::Look<'_>,
+    ) {
+        self.inner.shaft_figure(target, preview, view, look);
+    }
+
+    fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
+        self.inner.end_plate_ends(labels, enabled)
+    }
+
+    fn end_plate_plates(&mut self, label: &str, names: &[String], open: &mut bool) {
+        self.inner.end_plate_plates(label, names, open);
+    }
+
+    fn end_plate_preview(&mut self, app: &mut SolveApp, k: &mut crate::dialogs_end_plate::EndPlate) {
+        self.inner.end_plate_preview(app, k);
+    }
+
+    fn gdt_fields(
+        &mut self,
+        draft: &mut crate::drawing_workspace::gdt::Draft,
+        given: &crate::drawing_workspace::gdt::Given<'_>,
+    ) -> Option<&'static str> {
+        self.inner.gdt_fields(draft, given)
+    }
+
+    fn popup_visible(&mut self, id: &'static str) {
+        self.inner.popup_visible(id);
+    }
+
+    fn start_drag<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.inner.start_drag(value);
+    }
+
+    fn take_drop<T: Send + Sync + 'static>(&mut self) -> Option<std::sync::Arc<T>> {
+        self.inner.take_drop()
+    }
+
+    fn block(&mut self, key: &str, title: &str, first: bool, body: impl FnOnce(&mut super::tool_body::FieldsSink<'_>)) {
+        self.inner.block(key, title, first, body);
+    }
 }
 
 /// The Name row of a feature being edited: Enter in it.
@@ -1452,26 +1688,6 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
         return false;
     }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
-}
-
-/// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
-/// command always has, a typed name is sent as `body_name` (#20776).
-fn body_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    // Shown for every feature that can make a body, and greyed out unless the operation is New
-    // Body: a window whose operation is still being chosen keeps its size instead of jumping as
-    // the row comes and goes (only New Body sends the name, see `apply_body_name`).
-    let Some(new_body) = body_name_slot(&d.kind) else { return false };
-    let mut name = d.extra.get("body_name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let enter = render(host, [Field::text("body_name", "ui.body_name", &mut name, tr!("ui.body_name_hint")).enabled(new_body)]);
-    if !new_body {
-        return false;
-    }
-    if name.trim().is_empty() {
-        d.extra.remove("body_name");
-    } else {
-        d.extra.insert("body_name".into(), json!(name));
-    }
-    enter
 }
 
 fn extra_segments(host: &mut impl ToolBody, label: &str, extra: &mut serde_json::Map<String, Value>, key: &str, choices: &[(&str, &str)]) {
@@ -1639,7 +1855,6 @@ fn coil_rows(
         }
     }
     let enter = !from_sketch && coil_section_rows(host, extra);
-    extra_options(host, "coil_options", extra, &[("Clockwise", "clockwise"), ("Reverse Direction", "reversed")]);
     enter || axis_enter
 }
 
@@ -1698,7 +1913,7 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
-fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+fn additional_rows<H: ToolBody>(app: &mut SolveApp, d: &mut Dialog, host: &mut BeforeSections<'_, H>) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;
@@ -1921,8 +2136,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 }
             }
             crate::op_auto::component_op_row(host, "bf_op", operation, &mut d.op_auto);
-            extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
+            let new_body = op_is_new_body(*operation);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            host.flush_name_rows(Some(new_body));
+            extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
@@ -1995,6 +2212,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            host.flush_name_rows(body_name_slot(&d.kind));
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
@@ -2101,11 +2319,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
+            let is_coil = *cmd == "solid.coil";
             if crate::dialogs_new_component::primitive_offers(cmd) {
                 crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
+                let new_body = op_is_new_body(*operation);
                 enter |= crate::dialogs_new_component::name_row(d, host);
+                if is_coil {
+                    host.flush_name_rows(Some(new_body));
+                }
             } else {
                 crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+                if is_coil {
+                    host.flush_name_rows(Some(op_is_new_body(*operation)));
+                }
+            }
+            if is_coil {
+                extra_options(host, "coil_options", &mut d.extra, &[("Clockwise", "clockwise"), ("Reverse Direction", "reversed")]);
             }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {

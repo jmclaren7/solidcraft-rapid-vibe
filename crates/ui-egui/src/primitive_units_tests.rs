@@ -1410,6 +1410,58 @@ fn editing_a_primitive_shows_the_name_its_body_was_given() {
     assert_eq!(sent_body_name(&h).as_deref(), Some("Frame"));
 }
 
+#[test]
+fn coil_places_operation_name_and_body_name_before_options() {
+    use egui::accesskit::Role;
+
+    let bounds = |h: &Harness, role: Role, label: &str| {
+        h.output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .rev()
+            .filter(|(_, n)| n.role() == role && n.label() == Some(label))
+            .find_map(|(_, n)| n.bounds().filter(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .unwrap_or_else(|| panic!("missing {role:?} {label:?}"))
+    };
+
+    let mut h = design("mm");
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.app.start("solid.coil");
+    h.frames(3);
+    assert!(shows_body_name(&h), "coil New Body enables Body Name");
+
+    let body_name_label = tr!("ui.body_name");
+    let op_y = h.widget("Operation").expect("Operation row")[1];
+    let body_name = bounds(&h, Role::TextInput, body_name_label);
+    let options = bounds(&h, Role::DisclosureTriangle, "Options");
+    assert!(op_y < (body_name.y0 + body_name.y1) / 2.0 && body_name.y1 <= options.y0 + 0.5, "new coil order: op_y={op_y} {body_name:?} {options:?}");
+
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("  Spring "));
+    h.frames(2);
+    assert_eq!(sent_body_name(&h).as_deref(), Some("Spring"));
+    ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!(crate::open_meshing::session_world(&h.app.session).body("Spring").is_some());
+
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shows_body_name(&h));
+    assert_eq!(sent_body_name(&h).as_deref(), Some("Spring"));
+
+    let op_y = h.widget("Operation").expect("Operation row")[1];
+    let name = bounds(&h, Role::TextInput, "Name");
+    let body_name = bounds(&h, Role::TextInput, body_name_label);
+    let options = bounds(&h, Role::DisclosureTriangle, "Options");
+    assert!(
+        op_y < (name.y0 + name.y1) / 2.0 && name.y1 <= body_name.y0 + 0.5 && body_name.y1 <= options.y0 + 0.5,
+        "edit coil order: op_y={op_y} {name:?} {body_name:?} {options:?}"
+    );
+}
+
 /// #20674: the Coil dialog sizes the coil by revolutions and pitch (as before), height and pitch,
 /// or height and revolutions; the command gets exactly the chosen pair. A height is the centre
 /// line's or, chosen beside it, the coil's end to end (#20736).
