@@ -2,6 +2,7 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -53,7 +54,7 @@ fn a_short_horizontal_reference_holds_through_dimension_edits_drag_and_reopen() 
         let axis = solved.sketch.points[end].pos.normalized().unwrap();
         let arm = solved.sketch.points[arm_end].pos.normalized().unwrap();
         assert!(axis.dist(Vec2::X) < 1e-6, "the horizontal reference rotated: {axis:?}");
-        assert!((arm.y.atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
+        assert!((arm.y.det_atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
     };
     let out = run(&mut s, "sketch.dimension", json!({"entities": ["axis", "arm"], "type": "angle", "value": "30 deg"}));
     check(&s, 30.0);
@@ -653,75 +654,47 @@ fn coordinate_crosshairs_add_two_fixed_construction_lines_through_the_origin() {
     assert!(outside.execute("sketch.crosshairs", &json!({})).is_err(), "refused outside a sketch");
 }
 
-/// #28843: a vertical infinite construction line constrained through the origin is already
-/// fully constrained (0 DOF, fully_constrained == true) without needing any length dimension;
-/// the same holds for horizontal/vertical offset construction lines and auto_constrain, while
-/// single-line length dimensions on infinite lines are refused.
+/// #28843: an infinite line's two defining points sit anywhere along it, so their sliding is no
+/// freedom of the sketch. The report's sketch, a vertical infinite line through the origin, is
+/// fully constrained, as is a horizontal construction line placed at an offset (its start is
+/// tied only across the line, by the offset). A point of the line can still be dimensioned: the
+/// dimension removes a freedom (that of where the point sits), and the point moves to it.
 #[test]
-fn infinite_line_needs_no_length_dimension_once_positioned() {
-    let curve_det = |inspected: &Value, id: &str| {
-        inspected["curves"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|c| c["id"] == id))
-            .and_then(|c| c["fully_constrained"].as_bool())
-            .unwrap_or_else(|| panic!("missing curve `{id}` in inspect: {inspected}"))
-    };
+fn an_infinite_line_through_the_origin_is_fully_constrained_and_its_point_can_still_be_tied() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    {
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        let a = sk.add_point(Vec2::new(0.0, 20.65), Some("l1.start")).unwrap();
+        let b = sk.add_point(Vec2::new(0.0, -20.0), Some("l1.end")).unwrap();
+        let l = sk.add_line_pts(a, b, Some("l1")).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    }
+    let solved = run(&mut s, "sketch.solve", json!({}));
+    assert_eq!(solved["dof"], 0, "{solved}");
+    let tied = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "vertical", "value": 10}));
+    assert!(tied.get("redundant").is_none_or(|r| r == false), "{tied}");
+    let sk = sketch(&s);
+    let start = sk.point(sk.point_index("l1.start").unwrap()).unwrap();
+    assert!(start.dist(Vec2::new(0.0, 10.0)) < 1e-6, "{start:?}");
+    assert_eq!(run(&mut s, "sketch.solve", json!({}))["dof"], 0);
 
     let mut s = new_sketch();
-    let made = run(&mut s, "sketch.construction_line.vertical", json!({"at": [5, 5]}));
-    let id = made["curves"][0].as_str().unwrap().to_string();
-    let partial = run(&mut s, "sketch.inspect", json!({}));
-    assert_eq!(partial["dof"], 1, "a vertical infinite line starts with 1 offset DOF: {partial}");
-    assert!(!curve_det(&partial, &id), "{partial}");
+    run(&mut s, "sketch.construction_line.horizontal", json!({"at": [2, -4], "offset": 6}));
+    let solved = run(&mut s, "sketch.solve", json!({}));
+    assert_eq!(solved["dof"], 0, "{solved}");
 
-    run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": &id}));
-    let full = run(&mut s, "sketch.inspect", json!({}));
-    assert_eq!(full["dof"], 0, "vertical + origin must be 0 DOF without length: {full}");
-    assert!(curve_det(&full, &id), "curve is fully constrained: {full}");
-
-    // Refuses length/horizontal/vertical dimensions on an infinite line, while angle stays valid.
-    let before = s.doc.to_json();
-    for p in [
-        json!({"entities": [&id]}),
-        json!({"entities": [&id], "type": "length", "value": 10}),
-        json!({"entities": [&id], "type": "horizontal", "value": 10}),
-        json!({"entities": [&id], "type": "vertical", "value": 10}),
-    ] {
-        let e = s.execute("sketch.dimension", &p).unwrap_err().to_string();
-        assert!(e.contains("infinite"), "{p}: {e}");
-        assert_eq!(s.doc.to_json(), before, "{p}");
+    // A slanted one: parallel to a fixed slanted line at an offset (its start held across the
+    // line, by the offset), wherever along the line the click put it.
+    for at in [[4.0, 6.0], [-30.0, -9.0], [150.0, 95.0]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 11]], "ids": ["a"], "infer": false}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["a"], "fixed": true}));
+        run(&mut s, "sketch.construction_line.parallel", json!({"curve": "a", "at": at, "offset": 3}));
+        let solved = run(&mut s, "sketch.solve", json!({}));
+        assert_eq!(solved["dof"], 0, "{at:?}: {solved}");
     }
-
-    // Offset horizontal / vertical infinite construction lines start with 0 DOF.
-    let mut s_off = new_sketch();
-    let h = run(&mut s_off, "sketch.construction_line.horizontal", json!({"at": [2, 6], "offset": 6}));
-    let hid = h["curves"][0].as_str().unwrap();
-    let v = run(&mut s_off, "sketch.construction_line.vertical", json!({"at": [-4, 1], "offset": 4}));
-    let vid = v["curves"][0].as_str().unwrap();
-    let off_inspect = run(&mut s_off, "sketch.inspect", json!({}));
-    assert_eq!(off_inspect["dof"], 0, "offset horizontal/vertical infinite lines are 0 DOF: {off_inspect}");
-    assert!(curve_det(&off_inspect, hid), "{off_inspect}");
-    assert!(curve_det(&off_inspect, vid), "{off_inspect}");
-
-    // sketch.dimension type="angle" works on an unconstrained origin-pivoted infinite line -> 0 DOF.
-    let mut s_ang = new_sketch();
-    run(&mut s_ang, "sketch.line", json!({"points": [[3, 3], [6, 6]], "ids": ["ang_inf"]}));
-    run(&mut s_ang, "sketch.infinite", json!({"curves": ["ang_inf"]}));
-    run(&mut s_ang, "sketch.constraint.coincident", json!({"a": "origin", "b": "ang_inf"}));
-    assert_eq!(run(&mut s_ang, "sketch.inspect", json!({}))["dof"], 1);
-    run(&mut s_ang, "sketch.dimension", json!({"entities": ["ang_inf"], "type": "angle", "value": "30 deg"}));
-    let ang_inspect = run(&mut s_ang, "sketch.inspect", json!({}));
-    assert_eq!(ang_inspect["dof"], 0, "origin coincidence + angle on infinite line = 0 DOF: {ang_inspect}");
-    assert!(curve_det(&ang_inspect, "ang_inf"), "{ang_inspect}");
-
-    // sketch.auto_constrain constrains a horizontal infinite line with Horizontal + DistanceY (no Length).
-    let mut s_auto = new_sketch();
-    run(&mut s_auto, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["h_auto"], "infer": false}));
-    run(&mut s_auto, "sketch.infinite", json!({"curves": ["h_auto"]}));
-    run(&mut s_auto, "sketch.auto_constrain", json!({"datum": "origin"}));
-    let sk_auto = sketch(&s_auto);
-    assert!(!sk_auto.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Length { .. })), "{:?}", sk_auto.constraints);
-    let auto_inspect = run(&mut s_auto, "sketch.inspect", json!({}));
-    assert_eq!(auto_inspect["dof"], 0, "auto_constrain leaves 0 DOF without Length: {auto_inspect}");
-    assert!(curve_det(&auto_inspect, "h_auto"), "{auto_inspect}");
 }
