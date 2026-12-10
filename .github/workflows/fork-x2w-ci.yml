@@ -181,10 +181,32 @@ jobs:
 
           case "${CHECK_MODE}" in
             fast)
+              # Known x2w runner environment / temporary upstream nightly exclusions:
+              # - gpu_integer_relative_fast_paths_match_ordered_rounding: fails on x2w's llvmpipe (LLVM 22.1.2)
+              #   CPU Vulkan driver (upstream Native Linux tests exclude solidcraft-gpu path::).
+              # - offset_rows_keep_mains_facts: temporary skip for upstream nightly regression #29844
+              #   (fix pending in tangency-labs/solidcraft#29921; remove once merged upstream).
+              FAST_SKIP_ARGS=(
+                "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
+                "--skip" "offset_rows_keep_mains_facts"
+              )
+              HAS_DASH_DASH=false
+              for arg in "${EXTRA_ARGS[@]}"; do
+                if [ "${arg}" = "--" ]; then
+                  HAS_DASH_DASH=true
+                  break
+                fi
+              done
+              FAST_EXTRA=("${EXTRA_ARGS[@]}")
+              if [ "${HAS_DASH_DASH}" = true ]; then
+                FAST_EXTRA+=("${FAST_SKIP_ARGS[@]}")
+              else
+                FAST_EXTRA+=("--" "${FAST_SKIP_ARGS[@]}")
+              fi
               echo "Running: cargo xtask fmt --check"
               cargo xtask fmt --check
-              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}"
+              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${FAST_EXTRA[@]}"
               ;;
             ci)
               echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}"
