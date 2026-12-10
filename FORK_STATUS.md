@@ -29,6 +29,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Upstream PR | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|
+| [tangency-labs/solidcraft#30232](https://github.com/tangency-labs/solidcraft/pull/30232) | perf(engine): motion checks place only the meshes of parts that come near each other | #20 | merged | 2026-12-10 | Skips placing contact meshes for apart or stationary pairs via exact reach-box pruning in `crates/engine/src/cmd/contact_sweep.rs` + bit-exact/mesh-skip tests |
 | [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) | perf(ui): previews and joint marks make no mesh of the placed parts they leave alone | #19 | merged | 2026-12-10 | Skips meshing unaffected placed parts during command previews and assembly joint-mark clicks (`crates/ui-egui/src/{dialogs_assembly,extrude_preview,preview}.rs`) + scale/placement/joint tests |
 
 ## Addressed Issues (Fork & Upstream)
@@ -52,6 +53,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-10 — PR Harvest (`#30232`):** Cherry-picked [tangency-labs/solidcraft#30232](https://github.com/tangency-labs/solidcraft/pull/30232) (`perf(engine): motion checks place only the meshes of parts that come near each other`) onto `harvest/upstream-pr-30232` and opened PR #20.
 - **2026-12-10 — PR Harvest (`#30253`):** Cherry-picked [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) (`perf(ui): previews and joint marks make no mesh of the placed parts they leave alone`) onto `harvest/upstream-pr-30253` and opened PR #19.
 - **2026-12-10 — Upstream Sync (`8e1641c34c`):** Merged `upstream/main` (`56e72183d5` -> `8e1641c34c`, +840 commits); integrated fork `NameRows`/`BeforeSections` (`#29701`) with upstream Keep Removed Material (`#29393`) and Wedge primitive (`#29894`) in `crates/ui-egui/src/dialogs_dense.rs`, merged `surface.thicken` params in `crates/engine/src/cmd/surface.rs`, and removed the temporary `offset_rows_keep_mains_facts` skip from `.github/workflows/fork-x2w-ci.yml` now that upstream `#29921` (`fea961daab`) landed.
 - **2026-12-10 — PR Rescue (`#29701`):** Rebased PR #14 ([tangency-labs/solidcraft#29701](https://github.com/tangency-labs/solidcraft/issues/29701)) onto `main` after #15 and #16, preserving `New Component` row wiring in `Kind::BoundaryFill`, `Kind::Pipe`, `Surf::Thicken`, and `Kind::Extrude` alongside `BeforeSections`/`NameRows`.
@@ -70,4 +72,3 @@ _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 - **2026-12-07 — Issue Builder (`#28085`):** Selected upstream issue [tangency-labs/solidcraft#28085](https://github.com/tangency-labs/solidcraft/issues/28085), fixed arc handling in `Sketch::virtual_corners` / `virtual_corner_polylines` and `view::sketch_lines_in`, added unit and engine regression tests, opened PR #3.
 - **2026-12-07 — Runner upgraded to `x2w` (WSL2 Linux):** Replaced Windows runner `x2` with WSL2 Linux runner `x2w` (`fork-x2w-ci.yml`, persistent ext4 `CARGO_TARGET_DIR`, `mold` + `sccache`).
 - **2026-12-07 — Issue Builder (`#27928`):** Selected upstream issue [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928), implemented O(N) blend edge lookup caching + regression tests in PR #1 (subsequently merged into `main`).
-- **2026-12-06 — Initial setup:** Enabled fork GitHub Issues, created tracking labels (`fork-goal`, `upstream-pr`, `upstream-issue`, `automated`, `blocked`), fast-forwarded `main` to upstream `e73866e26c`, and initialized `FORK_STATUS.md`.
