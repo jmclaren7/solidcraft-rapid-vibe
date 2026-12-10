@@ -28,6 +28,7 @@
 use super::{Block, Layout, State, Vec2, max_abs, set_point, system};
 use crate::linalg::Reduced;
 use crate::model::Sketch;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 
 /// What moving a group's axis ends costs LM's damping for the members left out of the solve.
@@ -74,7 +75,7 @@ impl Frame {
     fn moments(&self) -> Moments {
         let mut m = Moments { o: self.o, x: self.x, outer: 0.0, inner: 0.0, cross: [0.0; 2], radii: 0.0, reach: 1.0 };
         for &(_, u, v) in &self.points {
-            m.reach = m.reach.max((1.0 - u).hypot(v) + u.hypot(v));
+            m.reach = m.reach.max((1.0 - u).det_hypot(v) + u.det_hypot(v));
             // conj(1 − w)·w = (1 − u + iv)(u + iv) = u − u² − v² + iv.
             m.outer += (1.0 - u) * (1.0 - u) + v * v;
             m.inner += u * u + v * v;
@@ -113,7 +114,7 @@ pub(super) fn carry<'a>(sk: &Sketch, lay: &Layout, blocks: Blocks<'a>, reads_con
         return (blocks, reads_constant, Carried::default());
     }
     const MANY: usize = usize::MAX;
-    let pv = |p: usize| lay.point_xy_var(p);
+    let pv = |p: usize| lay.pvar.get(p).copied().flatten();
     let rv = |c: usize| lay.rvar.get(c).copied().flatten();
     // Per unknown (by its first variable): the group whose one frame row places it, or MANY
     // when more than one row does.
@@ -232,7 +233,7 @@ pub(super) fn damping(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)],
     let mut out = Vec::new();
     for (b, _) in blocks {
         let Block::Carried(m) = b else { continue };
-        let at = |p: usize, k: usize| lay.point_xy_var(p).and_then(|v| col.get(v + k).copied()).filter(|c| *c < n);
+        let at = |p: usize, k: usize| lay.pvar.get(p).copied().flatten().and_then(|v| col.get(v + k).copied()).filter(|c| *c < n);
         let cols = [at(m.o, 0), at(m.o, 1), at(m.x, 0), at(m.x, 1)];
         let mut w = [[0.0; 4]; 4];
         for k in 0..2 {
@@ -296,7 +297,7 @@ impl Carried<'_> {
                 (o, end - o, o.dist(end))
             };
             for &(p, u, v) in &frame.points {
-                if let Some(var) = lay.point_xy_var(p) {
+                if let Some(var) = lay.pvar.get(p).copied().flatten() {
                     set_point(x, var, o + d * u + d.perp() * v);
                 }
             }
@@ -319,17 +320,6 @@ impl Carried<'_> {
         mask
     }
 
-    /// Mark every point participating in a left-out group's frame (axis ends and carried members).
-    pub(super) fn mark_points(&self, blocked: &mut [bool]) {
-        for fr in &self.frames {
-            for p in [fr.o, fr.x].into_iter().chain(fr.points.iter().map(|(p, _, _)| *p)) {
-                if let Some(m) = blocked.get_mut(p) {
-                    *m = true;
-                }
-            }
-        }
-    }
-
     /// The points left out, ascending.
     #[cfg(test)]
     pub(super) fn points(&self) -> Vec<usize> {
@@ -348,7 +338,7 @@ impl Carried<'_> {
         if self.frames.is_empty() {
             return Vec::new();
         }
-        let var = |p: usize| lay.point_xy_var(p);
+        let var = |p: usize| lay.pvar.get(p).copied().flatten();
         (0..self.frames.len())
             .filter(|f| self.frames.get(*f).is_some_and(|fr| [fr.o, fr.x].into_iter().filter_map(var).any(|v| vars.binary_search(&v).is_ok())))
             .collect()
@@ -357,7 +347,7 @@ impl Carried<'_> {
     /// Mark the left-out unknowns of the groups whose axis ends are both constants determined,
     /// and return the rank of their rows.
     pub(super) fn settle_constant(&self, lay: &Layout, det: &mut [bool]) -> usize {
-        let var = |p: usize| lay.point_xy_var(p);
+        let var = |p: usize| lay.pvar.get(p).copied().flatten();
         let mut rank = 0;
         for frame in self.frames.iter().filter(|fr| var(fr.o).is_none() && var(fr.x).is_none()) {
             rank += self.mark(lay, frame, det, |_| true);
@@ -418,7 +408,7 @@ impl Carried<'_> {
         let slots: Vec<[Option<usize>; 4]> = frames
             .iter()
             .map(|f| {
-                let at = |p: usize, k: usize| lay.point_xy_var(p).and_then(|v| col.get(v + k).copied()).filter(|c| *c < cols);
+                let at = |p: usize, k: usize| lay.pvar.get(p).copied().flatten().and_then(|v| col.get(v + k).copied()).filter(|c| *c < cols);
                 self.frames.get(*f).map_or([None; 4], |fr| [at(fr.o, 0), at(fr.o, 1), at(fr.x, 0), at(fr.x, 1)])
             })
             .collect();
@@ -471,7 +461,7 @@ impl Unit {
 
     fn vars(&self, lay: &Layout) -> Vec<usize> {
         match *self {
-            Unit::Point { p, .. } => lay.point_xy_var(p).map(|v| vec![v, v + 1]).unwrap_or_default(),
+            Unit::Point { p, .. } => lay.pvar.get(p).copied().flatten().map(|v| vec![v, v + 1]).unwrap_or_default(),
             Unit::Radius { r, .. } => lay.rvar.get(r).copied().flatten().into_iter().collect(),
         }
     }
