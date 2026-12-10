@@ -2866,6 +2866,112 @@ fn a_chamfered_start_of_a_thread_in_a_through_hole_countersinks_its_entry() {
     assert!(chamfered < plain && plain - chamfered < cone, "the countersink takes material away: {chamfered} vs {plain}, at most {cone}");
 }
 
+/// #29702: `tip: end` chamfers only the free end the thread runs to (away from where it starts).
+/// On a stud started from its top, only the bottom is chamfered; with an offset from the top, the
+/// far free end is chamfered while the start stays inside; a thread stopping inside the face or
+/// running into a shoulder is refused unless started from the shoulder towards the free end; in a
+/// through hole only the far mouth gets the countersink cone, and a blind hole's closed bottom is
+/// refused.
+#[test]
+fn a_tip_at_the_end_chamfers_only_the_far_end() {
+    let rf = 5.0 - 17.0 / 24.0 * 1.5 * 3f64.sqrt() / 2.0;
+    let cone_zs = |s: &Session, body_name: &str| -> Vec<f64> {
+        let st = s.model.state();
+        let body = &st.body(body_name).unwrap().body;
+        body.faces(1e-4)
+            .unwrap()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    solidcraft_kernel::face_surface(body, f.index),
+                    Some(solidcraft_kernel::FaceSurface::Cone { axis, .. }) if axis.z.abs() > 1.0 - 1e-9
+                )
+            })
+            .map(|f| f.centroid.z)
+            .collect()
+    };
+
+    // Full stud started from top: only the bottom (z = 0) is chamfered.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Stud"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 15], "designation": "M10", "tip": "end", "from": [5, 0, 30], "modeled": true}));
+    assert!(s.model.state().body("Stud").unwrap().body.validity().is_empty());
+    let want = m10_stock(0.0, 30.0, |z| 5f64.min(rf + z));
+    let got = exact_volume(&s, "Stud");
+    assert!((got - want).abs() < want * 1e-4, "{got} vs {want}");
+    let zs = cone_zs(&s, "Stud");
+    assert!(!zs.is_empty() && zs.iter().all(|&z| z < 5.0), "only bottom chamfered: {zs:?}");
+
+    // Without `from` on a stud, picking near the top starts at the top and chamfers the bottom;
+    // picking the middle refuses rather than guessing.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Stud"}));
+    let e = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "tip": "end", "modeled": true}));
+    assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("both ends of the face are free"));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 26], "designation": "M10", "tip": "end", "modeled": true}));
+    let got = exact_volume(&s, "Stud");
+    assert!((got - want).abs() < want * 1e-4, "{got} vs {want}");
+
+    // Save/reopen round-trip keeps `tip: "end"` and rebuilds the same geometry.
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"tip\":\"end\"") || saved.contains("\"tip\": \"end\""), "{saved}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert!((exact_volume(&reopened, "Stud") - got).abs() < 1e-6);
+
+    // With an offset from the top: `tip: end` chamfers the free far end (matching `tip: both`),
+    // while a partial length stopping inside the face is refused.
+    let offset_run = |tip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Stud"}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 15], "designation": "M10", "offset": 5, "from": [5, 0, 30], "tip": tip, "modeled": true}));
+        s
+    };
+    let end_off = offset_run("end");
+    let both_off = offset_run("both");
+    assert!((exact_volume(&end_off, "Stud") - exact_volume(&both_off, "Stud")).abs() < 1e-6);
+    let zs = cone_zs(&end_off, "Stud");
+    assert!(!zs.is_empty() && zs.iter().all(|&z| z < 5.0), "offset far end chamfered: {zs:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "body_name": "Stud"}));
+    let e = s.execute(
+        "solid.thread",
+        &json!({"face": [5, 0, 15], "designation": "M10", "offset": 5, "length": 15, "from": [5, 0, 30], "tip": "end", "modeled": true}),
+    );
+    assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("not a free end"));
+
+    // Shaft on collar (z = 10..35, free only at z = 35): starting from free top or omitting `from`
+    // runs to the shoulder so `tip: end` is refused; starting from the collar chamfers the free top.
+    let mut s = shaft_on_collar();
+    for extra in [json!({"from": [5, 0, 35]}), json!({})] {
+        let mut p = json!({"face": [5, 0, 25], "designation": "M10", "tip": "end", "modeled": true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("solid.thread", &p);
+        assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("not a free end"), "{p}");
+    }
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 25], "designation": "M10", "tip": "end", "from": [5, 0, 10], "modeled": true}));
+    assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+    let want_collar = PI * 64.0 * 10.0 + m10_stock(10.0, 35.0, |z| 5f64.min(rf + 35.0 - z));
+    let got_collar = exact_volume(&s, "Part");
+    assert!((got_collar - want_collar).abs() < want_collar * 1e-4, "{got_collar} vs {want_collar}");
+
+    // Internal through hole started from top: only bottom (z < 5) gets the countersink cone.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 10, "body_name": "Nut"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 8.5}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 5], "designation": "M10", "from": [4.25, 0, 10], "tip": "end", "modeled": true}));
+    assert!(s.model.state().body("Nut").unwrap().body.validity().is_empty());
+    let zs = cone_zs(&s, "Nut");
+    assert!(!zs.is_empty() && zs.iter().all(|&z| z < 5.0), "only bottom countersink: {zs:?}");
+
+    // Blind hole started from its mouth ends at the closed bottom, so `tip: end` is refused.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 8.5, "depth": 12}));
+    let e = s.execute("solid.thread", &json!({"face": [4.25, 0, 14], "designation": "M10", "from": [4.25, 0, 20], "tip": "end", "modeled": true}));
+    assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("not a free end"));
+}
+
 /// M10's groove section moved `d` out from the axis, clipped at the shaft's radius 5: the cut per
 /// radian of turn, ∫ r w(r - d) dr from its moved root out to 5 (w the section's own width at
 /// its radius, P/4 + 2 (ρ - root) tan 30°). A cubic in d until the root reaches the surface.
@@ -5212,6 +5318,10 @@ fn a_cosmetic_threads_chamfered_ends_are_cut() {
     assert!((both - 2.0 * ring).abs() < 1e-6 * ring, "both ends: {both} mm3 cut, two rings {}", 2.0 * ring);
     let far = cut(json!({"offset": 3, "from": [0, 0, 20]}));
     assert!((far - ring).abs() < 1e-6 * ring, "the far end only: {far} mm3 cut, one ring {ring}");
+    let end = cut(json!({"tip": "end", "from": [0, 0, 20]}));
+    assert!((end - ring).abs() < 1e-6 * ring, "tip end only: {end} mm3 cut, one ring {ring}");
+    let end_off = cut(json!({"tip": "end", "offset": 3, "from": [0, 0, 20]}));
+    assert!((end_off - ring).abs() < 1e-6 * ring, "tip end with offset: {end_off} mm3 cut, one ring {ring}");
 }
 
 #[test]

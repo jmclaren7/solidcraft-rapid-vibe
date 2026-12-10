@@ -58,6 +58,8 @@ pub enum ThreadTip {
     None,
     /// The end the thread starts from, which must be free.
     Start,
+    /// The free end the thread runs to (away from where it starts).
+    End,
     /// Every free end the thread reaches.
     Both,
 }

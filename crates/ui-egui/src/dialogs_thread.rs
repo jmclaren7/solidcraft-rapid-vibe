@@ -737,12 +737,14 @@ const FULL: usize = 0;
 const LENGTH: usize = 1;
 const UP_TO_EXTENT: usize = 2;
 const EXTENTS: &[(&str, &str)] = &[("Full", "full"), ("Length", "length"), ("Up to", "up_to")];
-/// The thread's chamfered ends, the command's `tip`: none, the free end it starts from, or every
-/// free end it reaches (a shaft's tip, ISO 4753; a hole's countersunk entry).
-const CHAMFER_AT: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("Both", ThreadTip::Both)];
+/// The thread's chamfered ends, the command's `tip`: none, the free end it starts from, the free
+/// end it runs to, or every free end it reaches (a shaft's tip, ISO 4753; a hole's countersunk
+/// entry).
+const CHAMFER_AT: &[(&str, ThreadTip)] =
+    &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
 /// The chamfered ends of a thread with an offset: its start lies inside the face, which no
-/// chamfer reaches, so none, or every free end it reaches.
-const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Both", ThreadTip::Both)];
+/// chamfer reaches, so none, the free end it runs to, or every free end it reaches.
+const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
 /// The thread's inner end: a square stop (the groove ends in its own profile) or a fade
 /// (ISO 3508's runout).
 const ENDS_AT: &[&str] = &["thread.end_square", "ui.fade"];
@@ -1202,13 +1204,13 @@ pub(crate) fn rows(
         o.ease_out = Ease::default();
     }
     if host.expanded("thread_ends", "Ends", true) {
-        // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
-        // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
-        // countersunk entry, on a cosmetic or a modelled thread. An offset start lies inside the
-        // face, which no chamfer reaches: with an offset the row offers None and Both, and a
-        // Start chosen shows as the `tip: both` it is sent as (`sent_tip`), which chamfers the
-        // free far end the thread reaches. The choice kept is the user's own, so clearing the
-        // offset brings back what they chose.
+        // The chamfered ends, the command's `tip`: none, the free end the thread starts from, the
+        // free end it runs to, or every free end it reaches (a stud's two ends); a shaft's tip
+        // (ISO 4753), a hole's countersunk entry, on a cosmetic or a modelled thread. An offset
+        // start lies inside the face, which no chamfer reaches: with an offset the row offers None,
+        // End and Both, and a Start chosen shows as the `tip: both` it is sent as (`sent_tip`),
+        // which chamfers the free far end the thread reaches. The choice kept is the user's own, so
+        // clearing the offset brings back what they chose.
         let choices = if o.has_offset(doc) { CHAMFER_AT_OFFSET } else { CHAMFER_AT };
         let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
         let shown = sent_tip(o, doc);
