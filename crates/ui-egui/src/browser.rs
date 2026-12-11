@@ -33,6 +33,11 @@ pub(crate) fn reveal_feature(app: &mut SolveApp, id: u64, body: &str) {
     features::reveal(app, id, body);
 }
 
+/// Find in Browser for a feature by id without a newly created body.
+pub(crate) fn reveal_feature_in_browser(app: &mut SolveApp, id: u64) {
+    features::reveal_in_browser(app, id);
+}
+
 /// Whether folders start open: unless Preferences › Layout › Browser rows start closed is on,
 /// when they, and placements whatever "Components start open" says ([`placement_open`]), open
 /// with their arrow, Find in Browser or Expand All (#8768). The design's own row always starts
@@ -117,6 +122,18 @@ pub(crate) fn reveal_occurrence(app: &mut SolveApp, path: &[u64]) {
     find_occurrence_in_tree(app, path);
 }
 
+fn component_reveal_path(app: &SolveApp, component: u64) -> Option<Vec<u64>> {
+    if component == 0 {
+        return Some(Vec::new());
+    }
+    if app.session.active_component == component
+        && let Some(path) = app.session.active_occurrence_path.as_ref().filter(|p| !p.is_empty())
+    {
+        return Some(path.clone());
+    }
+    app.session.doc.placements().into_iter().find(|(owner, _, _)| *owner == component).map(|(_, path, _)| path)
+}
+
 /// Find in Browser for a sketch: show the Browser and open the rows down to its Sketches folder.
 pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
     sync_reveals(app);
@@ -125,16 +142,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
         reveal_in_history(app, id);
         return;
     }
-    let Some(component) = app.session.doc.feature(id).map(|f| f.component) else { return };
-    let path = if component == 0 {
-        Vec::new()
-    } else {
-        app.session
-            .active_occurrence_path
-            .clone()
-            .filter(|_| app.session.active_component == component)
-            .unwrap_or_else(|| app.session.doc.first_path(component))
-    };
+    let Some(f) = app.session.doc.feature(id) else { return };
+    if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+        return;
+    }
+    if folder_hidden_by_preference(app, "sketches") {
+        app.tree.reveal_sketch = None;
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, id);
+        request_timeline_reveal(app, id);
+        reveal_shared_panel(app, "history");
+        return;
+    }
+    let component = f.component;
+    let Some(path) = component_reveal_path(app, component) else { return };
     app.ui.show_browser = true;
     reveal_shared_panel(app, "browser");
     app.tree.reveal = None;
@@ -142,7 +163,9 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
     app.tree.reveal_feature = None;
+    app.tree.reveal_joint = None;
     app.tree.found = None;
+    app.tree.reveal_sketch = Some(id);
     open_found_item_rows(app, component, &path, "sketches", &id.to_string());
 }
 
@@ -154,6 +177,35 @@ pub(crate) fn reveal_joints(app: &mut SolveApp) {
     reveal_shared_panel(app, "browser");
     set_open(app, "c0", true, true);
     set_open(app, "c0/joints", true, true);
+}
+
+/// Find in Browser for a joint: select it in the tree, show the Browser, and scroll to its row in Joints.
+pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
+    sync_reveals(app);
+    if !app.session.doc.assembly.joints.iter().any(|j| j.id == id) {
+        return;
+    }
+    app.tree.search.clear();
+    if app.tree.picked_joints != [id] {
+        app.tree.picked_timeline_groups.clear();
+        app.tree.timeline_anchor = None;
+        app.tree.picked_joints = vec![id];
+        app.tree.picked_canvases.clear();
+        app.tree.picked_components.clear();
+        app.tree.picked_links.clear();
+        let _ = app.run("select.clear", json!({}));
+    }
+    app.ui.show_browser = true;
+    reveal_shared_panel(app, "browser");
+    app.tree.reveal = None;
+    app.tree.reveal_source = None;
+    app.tree.reveal_occurrence = None;
+    app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_feature = None;
+    app.tree.found = None;
+    app.tree.reveal_joint = Some(id);
+    open_found_rows(app, vec![("c0".to_string(), true), ("c0/joints".to_string(), rows_start_open(app))]);
 }
 
 /// What the last Find in Browser found.
@@ -229,6 +281,8 @@ fn find_in_tree(app: &mut SolveApp, body: &str) {
     app.tree.reveal_feature = None;
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
     app.tree.reveal = Some(body.to_string());
     remember_reveal_source(app, body);
     let Some((component, source, path)) = body_placement(app, body) else { return };
@@ -267,6 +321,8 @@ pub(crate) fn reveal_construction(app: &mut SolveApp, id: u64) {
     app.tree.reveal_source = None;
     app.tree.reveal_occurrence = None;
     app.tree.reveal_feature = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
     app.tree.found = None;
     app.tree.reveal_construction = Some(id);
     // The design's own construction is in no placement; a component's is under its first one.
@@ -293,6 +349,8 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
     app.tree.reveal_source = None;
     app.tree.reveal_feature = None;
     app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
     app.tree.found = None;
     app.tree.reveal_occurrence = Some(path.to_vec());
     let placement_start_open = app.preferences.browser_components_open && rows_start_open(app);
@@ -401,6 +459,10 @@ pub struct TreeState {
     /// Scroll to this construction plane's, axis's or point's row (its feature id): Find in
     /// Browser on one in the 3D view (#15355). [`reveal_construction`] opens the rows above it.
     reveal_construction: Option<u64>,
+    /// Scroll to this sketch's row (its feature id): Find in Browser on a sketch.
+    pub(crate) reveal_sketch: Option<u64>,
+    /// Scroll to this joint's row in the root Joints folder: Find in Browser on a joint.
+    pub(crate) reveal_joint: Option<u64>,
     /// The Redefine Sketch Plane panel (sketch id).
     pub redefine: Option<u64>,
     pub redefine_draft: Option<crate::sketch_attachment_ui::Draft>,
@@ -486,6 +548,8 @@ pub(crate) struct PendingReveals {
     session: Option<u64>,
     body: Option<String>,
     construction: Option<u64>,
+    sketch: Option<u64>,
+    joint: Option<u64>,
     source: Option<BodyRevealSource>,
     occurrence: Option<Vec<u64>>,
     feature: Option<features::Reveal>,
@@ -498,6 +562,8 @@ pub(crate) fn discard_reveals(app: &mut SolveApp) {
     app.tree.reveal_occurrence = None;
     app.tree.reveal_feature = None;
     app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
     app.tree.timeline_reveal = None;
     app.tree.view_pick = None;
     app.tree.open_sketch_pick = None;
@@ -523,6 +589,8 @@ pub(crate) fn take_reveals(app: &mut SolveApp) -> PendingReveals {
         session: Some(app.session.uid),
         body: app.tree.reveal.take(),
         construction: app.tree.reveal_construction.take(),
+        sketch: app.tree.reveal_sketch.take(),
+        joint: app.tree.reveal_joint.take(),
         source: app.tree.reveal_source.take(),
         occurrence: app.tree.reveal_occurrence.take(),
         feature: app.tree.reveal_feature.take(),
@@ -535,6 +603,8 @@ pub(crate) fn restore_reveals(app: &mut SolveApp, pending: PendingReveals) {
     if pending.session == Some(app.session.uid) {
         app.tree.reveal = pending.body;
         app.tree.reveal_construction = pending.construction;
+        app.tree.reveal_sketch = pending.sketch;
+        app.tree.reveal_joint = pending.joint;
         app.tree.reveal_source = pending.source;
         app.tree.reveal_occurrence = pending.occurrence;
         app.tree.reveal_feature = pending.feature;
@@ -2194,6 +2264,16 @@ fn construction_reveal(app: &SolveApp) -> Option<u64> {
     app.tree.content.browser_presentation().then_some(app.tree.reveal_construction).flatten()
 }
 
+/// The sketch row Find in Browser scrolls to, while the Browser shows its own rows.
+fn sketch_reveal(app: &SolveApp) -> Option<u64> {
+    app.tree.content.browser_presentation().then_some(app.tree.reveal_sketch).flatten()
+}
+
+/// The joint row Find in Browser scrolls to, while the Browser shows its own rows.
+pub(crate) fn joint_reveal(app: &SolveApp) -> Option<u64> {
+    app.tree.content.browser_presentation().then_some(app.tree.reveal_joint).flatten()
+}
+
 /// A hidden or collapsed presentation retains its request. Removed targets expire here.
 pub(crate) fn prune_reveals(app: &mut SolveApp) {
     sync_reveals(app);
@@ -2229,6 +2309,12 @@ pub(crate) fn prune_reveals(app: &mut SolveApp) {
     }
     if app.tree.reveal_construction.is_some_and(|id| app.session.doc.feature(id).is_none()) {
         app.tree.reveal_construction = None;
+    }
+    if app.tree.reveal_sketch.is_some_and(|id| app.session.doc.feature(id).is_none()) {
+        app.tree.reveal_sketch = None;
+    }
+    if app.tree.reveal_joint.is_some_and(|id| !app.session.doc.assembly.joints.iter().any(|j| j.id == id)) {
+        app.tree.reveal_joint = None;
     }
 }
 
@@ -4305,7 +4391,8 @@ fn entry_row(
     let start_open = rows_start_open(app);
     let patterns_open = pattern_key.is_some_and(|key| is_open(app, key, start_open));
     let revealed = (folder == "bodies" && body_reveal(app).is_some_and(|b| e.row_key.strip_prefix("b:") == Some(b)))
-        || (folder == "construction" && construction_reveal(app).is_some_and(|id| e.key == id.to_string()));
+        || (folder == "construction" && construction_reveal(app).is_some_and(|id| e.key == id.to_string()))
+        || (folder == "sketches" && sketch_reveal(app).is_some_and(|id| e.key == id.to_string()));
     // Features under bodies (#11945): the body row folds open on the features that built it.
     let built_key = (folder == "bodies"
         && unsearched
@@ -4432,6 +4519,13 @@ fn entry_row(
         && crate::semantic_content::scroll_acknowledged(rows.ui(), rect)
     {
         app.tree.reveal_construction = None;
+    }
+    if folder == "sketches"
+        && sketch_reveal(app).is_some_and(|id| e.key == id.to_string())
+        && let Some(rect) = r.rect
+        && crate::semantic_content::scroll_acknowledged(rows.ui(), rect)
+    {
+        app.tree.reveal_sketch = None;
     }
     if r.eye {
         // Ctrl-click (Command on macOS) isolates this body. The engine's isolate

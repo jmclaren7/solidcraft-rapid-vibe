@@ -52,6 +52,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
             } else if let Some(id) = id_of(p, "construction") {
                 crate::browser::reveal_construction(app, id);
+            } else if let Some(joint) = id_of(p, "joint") {
+                crate::browser::reveal_joint(app, joint);
             } else if let Some(features) = ids_of(p, "features") {
                 crate::timeline::find_in_browser(app, &features);
             } else if let Some(f) = id_of(p, "feature") {

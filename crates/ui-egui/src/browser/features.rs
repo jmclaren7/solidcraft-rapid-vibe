@@ -45,15 +45,69 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
         return;
     };
     let Some(path) = super::placement_named(app, &source, component, body) else { return };
+    reveal_at_path(app, id, component, path);
+}
+
+/// Reveal a feature by id in its Browser `Features` folder (or its modified body if hidden).
+pub(crate) fn reveal_in_browser(app: &mut SolveApp, id: u64) {
+    sync_reveals(app);
+    app.tree.search.clear();
+    let Some(feature) = app.session.doc.feature(id) else { return };
+    if matches!(feature.kind, FeatureKind::Sketch { .. }) {
+        super::reveal_sketch(app, id);
+        return;
+    }
+    if feature.kind.is_construction() {
+        super::reveal_construction(app, id);
+        return;
+    }
+    if app.preferences.history_in_browser {
+        reveal_in_history(app, id);
+        return;
+    }
+    if app.preferences.browser_hide_features_folder {
+        if let Some(body) = feature_world_body(app, id, feature.component) {
+            super::reveal_body(app, &body);
+            return;
+        }
+        app.tree.reveal_feature = None;
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, id);
+        super::request_timeline_reveal(app, id);
+        reveal_shared_panel(app, "history");
+        return;
+    }
+    let Some(path) = super::component_reveal_path(app, feature.component) else { return };
+    reveal_at_path(app, id, feature.component, path);
+}
+
+fn feature_world_body(app: &SolveApp, id: u64, component: u64) -> Option<String> {
+    let path = super::component_reveal_path(app, component)?;
+    let state = app.session.model.state();
+    let names = solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state);
+    let body_features = app.session.body_features();
+    state
+        .bodies
+        .iter()
+        .filter(|b| b.component == component)
+        .find(|b| body_features.get(&b.name).is_some_and(|fs| fs.contains(&id)))
+        .map(|b| names.name(&b.name, component, &path))
+        .filter(|world_name| crate::open_meshing::session_world(&app.session).body(world_name).is_some())
+}
+
+fn reveal_at_path(app: &mut SolveApp, id: u64, component: u64, path: Vec<u64>) {
     app.ui.show_browser = true;
     reveal_shared_panel(app, "browser");
     app.tree.reveal = None;
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
+    app.tree.found = None;
     super::open_path(app, &path);
     let scope = if path.is_empty() { format!("c{component}") } else { occurrence_key(&path) };
     app.tree.open_row(&scope);
-    app.tree.expanded.insert(format!("{scope}/features"));
+    super::set_open(app, &format!("{scope}/features"), false, true);
     app.tree.reveal_feature = Some(Reveal { id, path, history: false });
 }
 
@@ -83,6 +137,8 @@ pub(crate) fn reveal_in_history(app: &mut SolveApp, id: u64) {
     set_open(app, &format!("{scope}/history"), true, true);
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
+    app.tree.reveal_sketch = None;
+    app.tree.reveal_joint = None;
     for folder in folder_chain(&app.session.doc.timeline_groups, id) {
         crate::timeline_folders::set_open(app, folder, true);
     }

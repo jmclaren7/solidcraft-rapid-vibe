@@ -1876,9 +1876,14 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
     let st = crate::open_meshing::session_world(&app.session);
     let mut bodies: Vec<String> = Vec::new();
     let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut valid_ids: Vec<u64> = Vec::new();
     // An id that names no feature of this design is left out.
-    for id in ids.iter().filter(|id| app.session.doc.feature(**id).is_some()) {
-        let made: Vec<String> = st.bodies.iter().filter(|b| b.feature == *id).map(|b| b.name.clone()).collect();
+    for &id in ids {
+        if app.session.doc.feature(id).is_none() {
+            continue;
+        }
+        valid_ids.push(id);
+        let made: Vec<String> = st.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
         if made.is_empty() {
             items.push(json!({"type": "feature", "id": id}));
         }
@@ -1890,10 +1895,14 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
         return;
     }
     let _ = app.run("select.set", json!({ "items": items }));
-    if !crate::browser::rows_start_open(app)
-        && let Some(first) = bodies.first()
-    {
+    if let Some(first) = bodies.first() {
         crate::browser::reveal_body(app, first);
+    } else if let Some(&first_id) = valid_ids.first() {
+        if app.session.doc.feature(first_id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
+            crate::browser::reveal_sketch(app, first_id);
+        } else {
+            crate::browser::reveal_feature_in_browser(app, first_id);
+        }
     }
 }
 
