@@ -20334,6 +20334,7 @@ fn feature_tools_with_constructor(
             to,
             to_ref,
             flip,
+            ..
         } => {
             let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
             // To Object, on a point or a reference, is in this feature's component frame: the

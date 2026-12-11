@@ -652,6 +652,7 @@ impl Builder {
             join_profile_curves: false,
             to: None,
             to_ref: None,
+            flip: false,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);
