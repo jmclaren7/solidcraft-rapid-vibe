@@ -20,9 +20,9 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 ## Upstream Sync State
 
-- **Last synced upstream commit:** `8e1641c34cf998582743db5bceec4b718dfff815` (`Merge #30213: Tests: joining almost-overlapping cylinders builds`)
-- **Last synced date:** 2026-12-10
-- **Sync method:** Merge commit `upstream/main` into `main` (+840 commits from `56e72183d5`)
+- **Last synced upstream commit:** `cc72b13ba1cd3d98343ce19ab71ac1ecd6c20023` (`Merge #30418: German UI: revise construction, modeling and sketch tool labels`)
+- **Last synced date:** 2026-12-11
+- **Sync method:** Merge commit `upstream/main` into `main` (+811 commits from `8e1641c34c`)
 
 ## Harvested Upstream PRs
 
@@ -30,8 +30,8 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 | Upstream PR | Title | Fork PR | Status | Date | Notes |
 |---|---|---|---|---|---|
-| [tangency-labs/solidcraft#30232](https://github.com/tangency-labs/solidcraft/pull/30232) | perf(engine): motion checks place only the meshes of parts that come near each other | #20 | merged | 2026-12-10 | Skips placing contact meshes for apart or stationary pairs via exact reach-box pruning in `crates/engine/src/cmd/contact_sweep.rs` + bit-exact/mesh-skip tests |
-| [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) | perf(ui): previews and joint marks make no mesh of the placed parts they leave alone | #19 | merged | 2026-12-10 | Skips meshing unaffected placed parts during command previews and assembly joint-mark clicks (`crates/ui-egui/src/{dialogs_assembly,extrude_preview,preview}.rs`) + scale/placement/joint tests |
+| [tangency-labs/solidcraft#30232](https://github.com/tangency-labs/solidcraft/pull/30232) | perf(engine): motion checks place only the meshes of parts that come near each other | #20 | superseded-by-upstream | 2026-12-11 | Upstream `#30232` (`aefe02cd1a`) merged into `upstream/main` |
+| [tangency-labs/solidcraft#30253](https://github.com/tangency-labs/solidcraft/pull/30253) | perf(ui): previews and joint marks make no mesh of the placed parts they leave alone | #19 | superseded-by-upstream | 2026-12-11 | Upstream `#30253` (`ee13b7729a`) merged into `upstream/main` |
 
 ## Addressed Issues (Fork & Upstream)
 
@@ -56,6 +56,7 @@ This file tracks autonomous bleeding-edge development on **`jmclaren7/solidcraft
 
 _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 
+- **2026-12-11 — Upstream Sync (`cc72b13ba1`):** Merged `upstream/main` (`8e1641c34c` -> `cc72b13ba1`, +811 commits); marked harvested upstream PRs `#30232` (`aefe02cd1a`) and `#30253` (`ee13b7729a`) as `superseded-by-upstream` in favour of upstream's merged commits; resolved `crates/engine/src/schema/features_tests.rs` conflict keeping both fork `tip: "end"` (`#29702`) and upstream `to_bottom: false` (`edcd38e4fd`) test cases; preserved all 6 open fork fixes (`#30302`, `#30211`, `#29702`, `#29701`, `#29323`, `#29075`).
 - **2026-12-10 — Issue Builder (`#30302`):** Selected upstream issue [tangency-labs/solidcraft#30302](https://github.com/tangency-labs/solidcraft/issues/30302), prioritised exact saved named-view matches before `home_view`/`StandardView::parse` in `view.apply`, checked `view.list` before routing lowercase standard-named views to `ui.view` in MCP `screenshot`, updated Browser saved-view double-clicks and `view_items` Restore to use `restore_saved_view`, added regression tests across engine/MCP/UI/CLI, and opened/merged PR #21.
 - **2026-12-10 — Issue Builder (`#30211`):** Selected upstream issue [tangency-labs/solidcraft/issues/30211](https://github.com/tangency-labs/solidcraft/issues/30211), deferred construction pick naming until after `to_active_frame` in `add_feature_in` (`name_construction_picks`), updated `PICKED_PLANES`/`PICKED_POINTS` and `timeline.redefine` world-geometry handling (`construct.plane.square_to_line`, `midplane`, `tangent`, `along_path`), fixed `plane_angle` face-base world axis/pivot mapping and `AlongPath`/`SquareToLine` dialog refills, fixed `shown_component_transform` for uncaptured moves, added regression tests in `construct_tests.rs`, and opened/merged PR #17.
 - **2026-12-10 — PR Harvest (`#30232`):** Cherry-picked [tangency-labs/solidcraft#30232](https://github.com/tangency-labs/solidcraft/pull/30232) (`perf(engine): motion checks place only the meshes of parts that come near each other`) onto `harvest/upstream-pr-30232` and opened PR #20.
@@ -75,5 +76,3 @@ _(Keep the most recent ~20 entries; archive or trim older ones as needed.)_
 - **2026-12-07 — Workflow cleanup:** Audited all 25 workflows in `.github/workflows/`, disabled the 16 still-active upstream workflows in GitHub Actions (leaving only `Fork CI (x2w)` enabled), cancelled 17 stuck queued runs, and documented the permanent workflow hygiene policy in `FORK_STATUS.md`.
 - **2026-12-07 — Issue Builder (`#28326`):** Selected upstream issue [tangency-labs/solidcraft#28326](https://github.com/tangency-labs/solidcraft/issues/28326), fixed `Kind::Mirror` world vs component origin plane mapping & Edit Feature refill (`dialogs.rs`), world-space `Session::mirror_meets` (`features.rs`), and combined placed-mirror ownership/frame preservation (`eval.rs`), added regression tests, and opened PR #4.
 - **2026-12-07 — Issue Builder (`#28085`):** Selected upstream issue [tangency-labs/solidcraft#28085](https://github.com/tangency-labs/solidcraft/issues/28085), fixed arc handling in `Sketch::virtual_corners` / `virtual_corner_polylines` and `view::sketch_lines_in`, added unit and engine regression tests, opened PR #3.
-- **2026-12-07 — Runner upgraded to `x2w` (WSL2 Linux):** Replaced Windows runner `x2` with WSL2 Linux runner `x2w` (`fork-x2w-ci.yml`, persistent ext4 `CARGO_TARGET_DIR`, `mold` + `sccache`).
-- **2026-12-07 — Issue Builder (`#27928`):** Selected upstream issue [tangency-labs/solidcraft#27928](https://github.com/tangency-labs/solidcraft/issues/27928), implemented O(N) blend edge lookup caching + regression tests in PR #1 (subsequently merged into `main`).
