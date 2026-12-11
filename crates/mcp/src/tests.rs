@@ -9321,3 +9321,56 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
 }
+
+/// #30302: `screenshot` restores saved named views even when their name matches a lowercase
+/// standard view (`top`, `iso`, `home`, `fit`), while unsaved standard views keep `ui.view`.
+#[test]
+fn screenshot_prefers_saved_views_over_standard_view_names() {
+    struct RecordingScreenshotBackend {
+        headless: Headless,
+        calls: Vec<(String, Value)>,
+    }
+    impl crate::Backend for RecordingScreenshotBackend {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.calls.push((method.into(), params.clone()));
+            if method == "ui.render" {
+                let path = params.get("path").and_then(Value::as_str).ok_or("missing path")?;
+                // Minimal valid 1x1 PNG header/bytes written so `screenshot` reads the image.
+                solidcraft_engine::io::vfs::write(path, &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).map_err(|e| e.to_string())?;
+                return Ok(json!({"path": path, "bytes": 8, "width": 64, "height": 64, "renderer": "cpu"}));
+            }
+            self.headless.call(method, params)
+        }
+        fn has_ui(&self) -> bool {
+            self.headless.has_ui()
+        }
+        fn describe(&self) -> String {
+            self.headless.describe()
+        }
+    }
+
+    let mut backend = RecordingScreenshotBackend { headless: Headless::new(solidcraft_engine_app::session()), calls: Vec::new() };
+    backend.headless.session.execute("solid.box", &json!({"length": 100, "width": 60, "height": 40})).unwrap();
+    for (name, yaw) in [("Top", 0.5), ("top", 0.8), ("iso", -0.6), ("home", 1.2)] {
+        backend
+            .headless
+            .session
+            .execute("view.save", &json!({"name": name, "camera": {"target": [0, 0, 20], "yaw": yaw, "pitch": 0.3, "distance": 500}}))
+            .unwrap();
+    }
+
+    for (name, yaw) in [("Top", 0.5), ("top", 0.8), ("iso", -0.6), ("home", 1.2)] {
+        backend.calls.clear();
+        let r = crate::tools::call_tool(&mut backend, "screenshot", &json!({"view": name, "width": 64, "height": 64}));
+        assert_ne!(r["isError"], true, "{name}: {r}");
+        assert_eq!(backend.headless.session.camera.map(|c| c.yaw), Some(yaw), "{name}");
+        assert!(!backend.calls.iter().any(|(m, _)| m == "ui.view"), "{name} should apply the saved view instead of ui.view: {:?}", backend.calls);
+    }
+
+    // An unsaved lowercase standard view still routes through `ui.view`.
+    backend.calls.clear();
+    let r = crate::tools::call_tool(&mut backend, "screenshot", &json!({"view": "front", "width": 64, "height": 64}));
+    assert_ne!(r["isError"], true, "{r}");
+    assert!(backend.calls.iter().any(|(m, p)| m == "ui.view" && p["view"] == "front"), "{:?}", backend.calls);
+    assert!(backend.headless.session.camera.is_none());
+}

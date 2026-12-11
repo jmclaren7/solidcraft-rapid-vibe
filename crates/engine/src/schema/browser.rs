@@ -1883,7 +1883,8 @@ impl JsonSchema for ApplyCamera {
 #[schemars(deny_unknown_fields)]
 pub struct ViewApplyKeys {
     /// A standard view: front, back, top, bottom, left, right, iso or home (the model framed
-    /// from there), or a named view's name. Not with `camera`.
+    /// from there), or a named view's name (an exact saved view name wins over a standard view).
+    /// Not with `camera`.
     #[serde(default)]
     pub view: Option<String>,
     /// A camera to turn to. Not with `view`.
