@@ -2441,8 +2441,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
     // A revolve To a plane through its axis keeps `to` on the half it turns to (#8527): flipping
     // it (or pointing it at another plane) moves that point to the half met in the new direction.
-    if let (FeatureKind::Revolve { flip: old_flip, to_ref: old_ref, .. }, FeatureKind::Revolve { to_ref: Some(_), flip, to, .. }) =
-        (&f.kind, &mut nf.kind)
+    if let (FeatureKind::Revolve { flip: old_flip, to_ref: old_ref, .. }, FeatureKind::Revolve { to_ref: Some(_), flip, .. }) = (&f.kind, &nf.kind)
         && (*old_flip != *flip || old_ref.is_none() || sets_path(set, "to_ref"))
         && !sets_path(set, "to")
     {
@@ -2452,7 +2451,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
         let before_state = s.model.state_before(id);
         let (vals, _) = s.doc.param_values();
-        if let Ok(Some(point)) = solidcraft_doc::revolve_to_plane_point(&s.doc, &vals, &before_state, &nf) {
+        if let Ok(Some(point)) = solidcraft_doc::revolve_to_plane_point(&s.doc, &vals, &before_state, &nf)
+            && let FeatureKind::Revolve { to, .. } = &mut nf.kind
+        {
             *to = Some(solidcraft_doc::FacePick(point));
         }
     }
