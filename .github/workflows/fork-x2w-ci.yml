@@ -1,16 +1,18 @@
 name: Fork CI (x2w)
 
-# Fork-only CI workflow running on the self-hosted WSL2 Linux runner (`x2w`).
-# Kept in a separate file from upstream's `ci.yml` to avoid merge conflicts.
+# Fork-only CI and preview release workflow running on the self-hosted WSL2 Linux runner (`x2w`).
+# Kept in a separate file from upstream's `ci.yml` / `release.yml` to avoid merge conflicts.
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       mode:
-        description: "Check mode to run on x2w"
+        description: "Mode to run on x2w"
         type: choice
         default: fast
         options:
@@ -19,6 +21,7 @@ on:
           - ci
           - check
           - test
+          - release
       packages:
         description: "Space-separated crate names for 'test', 'check', or 'fast' (optional)"
         type: string
@@ -27,14 +30,24 @@ on:
         description: "Extra arguments passed to the selected cargo/xtask command (optional)"
         type: string
         default: ""
+      dry_run:
+        description: "For 'release' mode: build and verify packages without publishing or pruning releases"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: fork-x2w-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: fork-x2w-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   x2w:
     name: x2w (${{ github.event.inputs.mode || 'fast' }})
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.mode || 'fast') != 'release')
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 90
     defaults:
@@ -235,3 +248,541 @@ jobs:
               exit 1
               ;;
           esac
+
+  release:
+    name: Preview release (Windows x64 via x2w)
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'release')
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      PREVIEW_RETENTION_DAYS: "2"
+      CARGO_XWIN_VERSION: "0.24.2"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure persistent Cargo cache, xwin cache, PATH, and fast host linker
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.local/bin:${PATH}"
+
+          if [ -d "${HOME}/.cargo/bin" ]; then
+            echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          fi
+          if [ -n "${CARGO_HOME:-}" ] && [ -d "${CARGO_HOME}/bin" ]; then
+            echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+            export PATH="${CARGO_HOME}/bin:${PATH}"
+          fi
+
+          # Expose versioned Ubuntu LLVM directories (e.g. /usr/lib/llvm-21/bin) if present.
+          while IFS= read -r llvm_bin; do
+            [ -d "${llvm_bin}" ] || continue
+            echo "${llvm_bin}" >> "${GITHUB_PATH}"
+            export PATH="${llvm_bin}:${PATH}"
+          done < <(find /usr/lib -maxdepth 2 -type d -path '/usr/lib/llvm-*/bin' 2>/dev/null | sort -Vr || true)
+
+          TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
+          XWIN_CACHE="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-xwin-cache")"
+          mkdir -p "${TARGET_DIR}" "${XWIN_CACHE}"
+          {
+            echo "CARGO_TARGET_DIR=${TARGET_DIR}"
+            echo "XWIN_CACHE_DIR=${XWIN_CACHE}"
+            echo "XWIN_ARCH=x86_64"
+            echo "CARGO_TERM_COLOR=always"
+            echo "RUST_BACKTRACE=1"
+          } >> "${GITHUB_ENV}"
+
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            {
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+            } >> "${GITHUB_ENV}"
+          elif command -v clang >/dev/null 2>&1 && command -v lld >/dev/null 2>&1; then
+            {
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang"
+              echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+            } >> "${GITHUB_ENV}"
+          fi
+
+          if command -v sccache >/dev/null 2>&1; then
+            {
+              echo "RUSTC_WRAPPER=sccache"
+              echo "SCCACHE_CACHE_SIZE=50G"
+            } >> "${GITHUB_ENV}"
+          fi
+
+          echo "CARGO_TARGET_DIR=${TARGET_DIR}"
+          echo "XWIN_CACHE_DIR=${XWIN_CACHE}"
+
+      - name: Prepare Windows x64 cross-compilation toolchain (cargo-xwin + LLVM)
+        run: |
+          set -euo pipefail
+          if ! rustup target list --installed | grep -qx "x86_64-pc-windows-msvc"; then
+            echo "Adding Rust target x86_64-pc-windows-msvc..."
+            rustup target add x86_64-pc-windows-msvc
+          fi
+
+          if ! command -v cargo-xwin >/dev/null 2>&1; then
+            echo "Installing cargo-xwin v${CARGO_XWIN_VERSION} into ${HOME}/.cargo/bin..."
+            mkdir -p "${HOME}/.cargo/bin"
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "${tmpdir}"' EXIT
+            base_url="https://github.com/rust-cross/cargo-xwin/releases/download/v${CARGO_XWIN_VERSION}"
+            tarball="cargo-xwin-v${CARGO_XWIN_VERSION}.x86_64-unknown-linux-musl.tar.gz"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "${tmpdir}/${tarball}" "${base_url}/${tarball}"
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "${tmpdir}/${tarball}.sha256" "${base_url}/${tarball}.sha256"
+            expected="$(awk '{print $1}' "${tmpdir}/${tarball}.sha256")"
+            actual="$(sha256sum "${tmpdir}/${tarball}" | awk '{print $1}')"
+            if [ "${expected}" != "${actual}" ]; then
+              echo "::error::SHA-256 mismatch for ${tarball}: expected ${expected}, got ${actual}"
+              exit 1
+            fi
+            tar -xzf "${tmpdir}/${tarball}" -C "${tmpdir}"
+            install -m 755 "${tmpdir}/cargo-xwin" "${HOME}/.cargo/bin/cargo-xwin"
+          fi
+
+          # Ensure unversioned LLVM tool names exist on PATH if only versioned binaries are installed.
+          for tool in clang-cl lld-link llvm-lib llvm-rc llvm-objdump; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              found="$(compgen -c "${tool}-" 2>/dev/null | sort -Vr | head -n 1 || true)"
+              if [ -n "${found}" ]; then
+                ln -sf "$(command -v "${found}")" "${HOME}/.local/bin/${tool}"
+              fi
+            fi
+          done
+
+          # Fall back to installing Ubuntu's llvm package if llvm-rc or llvm-lib is missing and passwordless sudo is available.
+          if ! command -v llvm-rc >/dev/null 2>&1 || ! command -v llvm-lib >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              echo "Installing llvm package for llvm-rc / llvm-lib..."
+              sudo -n apt-get update -q
+              sudo -n apt-get install -y --no-install-recommends llvm
+            fi
+          fi
+
+          echo "=== Cross-Compile Toolchain Check ==="
+          for cmd in rustc cargo cargo-xwin clang-cl lld-link llvm-lib llvm-rc llvm-objdump python3; do
+            if command -v "${cmd}" >/dev/null 2>&1; then
+              ver="$("${cmd}" --version 2>&1 | head -n 1 || true)"
+              printf "  [OK] %-14s %s (%s)\n" "${cmd}" "${ver}" "$(command -v "${cmd}")"
+            else
+              printf "  [--] %-14s not found\n" "${cmd}"
+            fi
+          done
+
+          for req in cargo-xwin clang-cl lld-link llvm-lib llvm-rc; do
+            if ! command -v "${req}" >/dev/null 2>&1; then
+              echo "::error::Missing required cross-compilation tool '${req}' on runner x2w. Install Ubuntu's 'clang lld llvm' packages."
+              exit 1
+            fi
+          done
+
+      - name: Resolve preview release version
+        id: meta
+        run: |
+          set -euo pipefail
+          cargo_ver="$(awk '
+            /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+            in_pkg && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
+          ' Cargo.toml)"
+          if [ -z "${cargo_ver}" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          base="${cargo_ver%%-*}"
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          utc_date="$(date -u +%Y%m%d)"
+          build_date="$(date -u +%Y-%m-%d)"
+          version="${base}-preview.${utc_date}.${GITHUB_RUN_NUMBER}.g${short_sha}"
+          tag="v${version}"
+          {
+            echo "base_version=${base}"
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "short_sha=${short_sha}"
+            echo "build_date=${build_date}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Preview release: ${tag} (${GITHUB_SHA})"
+
+      - name: Cross-compile Windows x64 binaries (cargo-xwin)
+        env:
+          # Static CRT matches packaging/windows/package.ps1 so no VC++ redistributable is needed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+          # Skip line-table PDB generation for portable preview zips (faster link, smaller target dir).
+          CARGO_PROFILE_RELEASE_DEBUG: "false"
+        run: |
+          set -euo pipefail
+          cargo xwin build --release --locked \
+            -p solidcraft -p solidcraft-cli --bins \
+            --target x86_64-pc-windows-msvc
+
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1 && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            sccache --show-stats
+          fi
+
+      - name: Verify PE binaries and package Windows x64 portable zip
+        env:
+          PREVIEW_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          target_dir = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+          version = os.environ["PREVIEW_VERSION"]
+          bin_dir = target_dir / "x86_64-pc-windows-msvc" / "release"
+          dist = root / "dist" / "release"
+          if dist.exists():
+              shutil.rmtree(dist)
+          dist.mkdir(parents=True, exist_ok=True)
+
+          # Verify PE machine (0x8664 = x64) and subsystem (2 = GUI, 3 = Console).
+          expected_bins = [
+              ("solidcraft.exe", 2),
+              ("solidcraft-cli-bundle.exe", 3),
+              ("solidcraft-cli.exe", 3),
+          ]
+          objdump = shutil.which("llvm-objdump")
+          for filename, expected_subsystem in expected_bins:
+              path = bin_dir / filename
+              if not path.is_file():
+                  sys.exit(f"ERROR: missing compiled binary {path}")
+              with path.open("rb") as f:
+                  header = f.read(4096)
+              if len(header) < 0x40 or header[:2] != b"MZ":
+                  sys.exit(f"ERROR: {filename} is not a valid MZ/PE executable")
+              pe_off = struct.unpack_from("<I", header, 0x3C)[0]
+              if pe_off + 0x5E > len(header):
+                  with path.open("rb") as f:
+                      f.seek(pe_off)
+                      pe_bytes = f.read(0x60)
+                  sig = pe_bytes[:4]
+                  machine = struct.unpack_from("<H", pe_bytes, 4)[0]
+                  subsystem = struct.unpack_from("<H", pe_bytes, 0x5C)[0]
+              else:
+                  sig = header[pe_off : pe_off + 4]
+                  machine = struct.unpack_from("<H", header, pe_off + 4)[0]
+                  subsystem = struct.unpack_from("<H", header, pe_off + 0x5C)[0]
+              if sig != b"PE\x00\x00":
+                  sys.exit(f"ERROR: {filename} missing PE signature")
+              if machine != 0x8664:
+                  sys.exit(f"ERROR: {filename} machine 0x{machine:X}, expected 0x8664 (x64)")
+              if subsystem != expected_subsystem:
+                  sys.exit(f"ERROR: {filename} subsystem {subsystem}, expected {expected_subsystem}")
+              print(f"ok {filename}: x64, PE subsystem {subsystem} ({path.stat().st_size / (1024 * 1024):.1f} MiB)")
+
+              if objdump:
+                  out = subprocess.check_output([objdump, "-p", str(path)], text=True)
+                  lines = out.splitlines()
+                  for i, line in enumerate(lines):
+                      if "Delay Import Table" in line:
+                          lines = lines[:i]
+                          break
+                  imports = [
+                      line.split("DLL Name:", 1)[1].strip().lower()
+                      for line in lines
+                      if "DLL Name:" in line
+                  ]
+                  if not imports:
+                      sys.exit(f"ERROR: could not read DLL imports of {filename}")
+                  if "opengl32.dll" in imports:
+                      sys.exit(f"ERROR: {filename} imports opengl32.dll at load time (must stay delay-loaded)")
+                  print(f"ok {filename}: no load-time opengl32.dll import ({len(imports)} DLLs)")
+
+          def make_zip(dest: Path, prefix: str, entries: list[tuple[Path, str]]) -> None:
+              with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for src, rel in entries:
+                      zf.write(src, f"{prefix}/{rel}")
+              with zipfile.ZipFile(dest, "r") as zf:
+                  bad = zf.testzip()
+                  if bad is not None:
+                      sys.exit(f"ERROR: corrupt entry {bad} in {dest}")
+              print(f"wrote {dest.name} ({dest.stat().st_size / (1024 * 1024):.1f} MiB)")
+
+          docs_full = [f for f in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD-PARTY-LICENSES.txt") if (root / f).is_file()]
+          docs_cli = [f for f in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "THIRD-PARTY-LICENSES.txt") if (root / f).is_file()]
+
+          # Portable zip: solidcraft.exe + solidcraft-cli.exe (the lightweight launcher) + docs/licences.
+          portable_prefix = f"solidcraft-{version}-windows-x64-portable"
+          portable_zip = dist / f"{portable_prefix}.zip"
+          portable_entries = [
+              (bin_dir / "solidcraft.exe", "solidcraft.exe"),
+              (bin_dir / "solidcraft-cli-bundle.exe", "solidcraft-cli.exe"),
+              *[(root / f, f) for f in docs_full],
+          ]
+          make_zip(portable_zip, portable_prefix, portable_entries)
+
+          # Version-less copy for stable preview download links.
+          stable_portable = dist / "solidcraft-windows-x64-portable.zip"
+          shutil.copy2(portable_zip, stable_portable)
+          print(f"wrote {stable_portable.name}")
+
+          # Standalone headless CLI zip.
+          cli_prefix = f"solidcraft-cli-{version}-windows-x64"
+          cli_zip = dist / f"{cli_prefix}.zip"
+          cli_entries = [
+              (bin_dir / "solidcraft-cli.exe", "solidcraft-cli.exe"),
+              *[(root / f, f) for f in docs_cli],
+          ]
+          make_zip(cli_zip, cli_prefix, cli_entries)
+
+          # SHA256SUMS.txt covering all packaged archives.
+          checksum_lines = []
+          for asset in sorted(p for p in dist.iterdir() if p.is_file()):
+              h = hashlib.sha256()
+              with asset.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              checksum_lines.append(f"{h.hexdigest()}  {asset.name}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+          print("SHA256SUMS.txt:")
+          print("\n".join(checksum_lines))
+          PY
+
+      - name: Dry-run summary
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        env:
+          PREVIEW_TAG: ${{ steps.meta.outputs.tag }}
+          PREVIEW_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Dry-run preview build: \`${PREVIEW_TAG}\` (\`${GITHUB_SHA::9}\`)"
+            echo
+            echo "Packages built and verified locally on \`x2w\` (no GitHub Release created or pruned):"
+            echo
+            echo '```'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Publish preview release and prune releases older than 2 days
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREVIEW_TAG: ${{ steps.meta.outputs.tag }}
+          PREVIEW_VERSION: ${{ steps.meta.outputs.version }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "main")
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          tag = os.environ["PREVIEW_TAG"]
+          version = os.environ["PREVIEW_VERSION"]
+          short_sha = os.environ["SHORT_SHA"]
+          retention_days = int(os.environ.get("PREVIEW_RETENTION_DAYS", "2"))
+          dist = Path(os.environ["GITHUB_WORKSPACE"]) / "dist" / "release"
+          api_base = f"https://api.github.com/repos/{repo}"
+
+          def api_request(method: str, url: str, body: dict | bytes | None = None, content_type: str | None = None, accept_404: bool = False):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "solidcraft-rapid-vibe-ci",
+              }
+              data = None
+              if isinstance(body, dict):
+                  data = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              elif isinstance(body, (bytes, bytearray)):
+                  data = bytes(body)
+                  headers["Content-Type"] = content_type or "application/octet-stream"
+                  headers["Content-Length"] = str(len(data))
+              for attempt in range(1, 4):
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  try:
+                      with urllib.request.urlopen(req, timeout=300) as resp:
+                          raw = resp.read()
+                          return json.loads(raw.decode("utf-8")) if raw else None
+                  except urllib.error.HTTPError as e:
+                      err_body = e.read().decode("utf-8", errors="replace")
+                      if accept_404 and e.code in (404, 422):
+                          return None
+                      if e.code >= 500 and attempt < 3:
+                          print(f"Transient HTTP {e.code} on {method} {url}, retrying ({attempt}/3)...", file=sys.stderr)
+                          time.sleep(attempt * 5)
+                          continue
+                      raise RuntimeError(f"GitHub API {method} {url} failed ({e.code}): {err_body}") from e
+                  except urllib.error.URLError as e:
+                      if attempt < 3:
+                          print(f"Network error on {method} {url}: {e}, retrying ({attempt}/3)...", file=sys.stderr)
+                          time.sleep(attempt * 5)
+                          continue
+                      raise
+
+          # Find newest published release for auto-generated notes range.
+          recent = api_request("GET", f"{api_base}/releases?per_page=30") or []
+          published = [r for r in recent if not r.get("draft")]
+          published.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "")
+          prev_tag = published[-1]["tag_name"] if published else None
+
+          checksums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          generated_notes = ""
+          notes_req = {"tag_name": tag, "target_commitish": sha}
+          if prev_tag and prev_tag != tag:
+              notes_req["previous_tag_name"] = prev_tag
+          try:
+              notes_resp = api_request("POST", f"{api_base}/releases/generate-notes", body=notes_req) or {}
+              generated_notes = (notes_resp.get("body") or "").strip()
+          except RuntimeError as e:
+              print(f"Warning: could not generate release notes ({e}); continuing without auto-notes.", file=sys.stderr)
+
+          body_parts = [
+              f"Automated Windows x64 preview build from `{ref_name}` at `{short_sha}` "
+              f"([workflow run]({run_url})).",
+              "",
+              f"- **Windows x64 portable:** unzip `solidcraft-{version}-windows-x64-portable.zip` "
+              f"(or `solidcraft-windows-x64-portable.zip`) and run `solidcraft.exe`.",
+              f"- **Standalone CLI:** `solidcraft-cli-{version}-windows-x64.zip`.",
+              "- **Unsigned preview build:** Windows SmartScreen may ask you to click **More info** -> **Run anyway**.",
+              f"- **Retention:** preview releases older than {retention_days} days are pruned automatically.",
+              "",
+              f"<details>\n<summary>SHA256SUMS.txt</summary>\n\n```\n{checksums}\n```\n\n</details>",
+          ]
+          if generated_notes:
+              body_parts.extend(["", generated_notes])
+          body_text = "\n".join(body_parts) + "\n"
+
+          payload = {
+              "tag_name": tag,
+              "target_commitish": sha,
+              "name": f"SolidCraft v{version} (preview)",
+              "body": body_text,
+              "draft": True,
+              "prerelease": True,
+              "make_latest": "false",
+              "generate_release_notes": False,
+          }
+          rel = api_request("POST", f"{api_base}/releases", body=payload)
+          rel_id = rel["id"]
+          upload_base = rel["upload_url"].split("{", 1)[0]
+          print(f"Created draft preview release id={rel_id} tag={tag}")
+
+          # Upload all packaged files before publishing the draft.
+          assets = sorted(p for p in dist.iterdir() if p.is_file())
+          for asset in assets:
+              ctype = "application/zip" if asset.suffix == ".zip" else "text/plain; charset=utf-8"
+              upload_url = f"{upload_base}?name={urllib.parse.quote(asset.name, safe='')}"
+              asset_bytes = asset.read_bytes()
+              print(f"Uploading {asset.name} ({len(asset_bytes) / (1024 * 1024):.2f} MiB)...")
+              try:
+                  api_request("POST", upload_url, body=asset_bytes, content_type=ctype)
+              except RuntimeError as e:
+                  # If a retry saw an already-uploaded partial asset, delete it and retry once.
+                  if "(422)" in str(e):
+                      existing = api_request("GET", f"{api_base}/releases/{rel_id}/assets") or []
+                      for item in existing:
+                          if item.get("name") == asset.name:
+                              api_request("DELETE", f"{api_base}/releases/assets/{item['id']}", accept_404=True)
+                      api_request("POST", upload_url, body=asset_bytes, content_type=ctype)
+                  else:
+                      raise
+
+          # Flip draft -> published preview release (prerelease=true, never latest).
+          published_rel = api_request(
+              "PATCH",
+              f"{api_base}/releases/{rel_id}",
+              body={"draft": False, "prerelease": True, "make_latest": "false"},
+          )
+          html_url = published_rel["html_url"]
+          print(f"Published preview release: {html_url}")
+
+          # Collect all releases first so pagination does not shift while deleting expired entries.
+          all_releases = []
+          page = 1
+          while True:
+              batch = api_request("GET", f"{api_base}/releases?per_page=100&page={page}") or []
+              if not batch:
+                  break
+              all_releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          # Prune preview (prerelease) releases older than retention_days and delete their tags.
+          cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=retention_days)
+          pruned = []
+          for item in all_releases:
+              if item.get("id") == rel_id or item.get("tag_name") == tag:
+                  continue
+              if not item.get("prerelease"):
+                  continue
+              ts_str = item.get("published_at") or item.get("created_at")
+              if not ts_str:
+                  continue
+              ts = dt.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+              if ts < cutoff:
+                  old_id = item["id"]
+                  old_tag = item.get("tag_name") or ""
+                  print(f"Pruning expired preview release {old_tag} (id={old_id}, timestamp={ts_str})...")
+                  api_request("DELETE", f"{api_base}/releases/{old_id}", accept_404=True)
+                  if old_tag:
+                      enc_tag = urllib.parse.quote(old_tag, safe="")
+                      api_request("DELETE", f"{api_base}/git/refs/tags/{enc_tag}", accept_404=True)
+                  pruned.append(f"{old_tag} ({ts_str})")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  f"### Published preview release: [{tag}]({html_url})",
+                  "",
+                  f"- Commit: `{sha}` (`{ref_name}`)",
+                  "- Type: **Pre-release** (`prerelease: true`, `latest: false`)",
+                  f"- Retention: keeps last **{retention_days} days** of preview releases",
+                  "",
+                  "#### Checksums",
+                  "```",
+                  checksums,
+                  "```",
+              ]
+              if pruned:
+                  lines.append("")
+                  lines.append(f"#### Pruned expired preview releases ({len(pruned)})")
+                  for entry in pruned:
+                      lines.append(f"- `{entry}`")
+              else:
+                  lines.append("")
+                  lines.append(f"No preview releases older than {retention_days} days to prune.")
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
+          PY
+
