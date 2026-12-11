@@ -8693,7 +8693,7 @@ fn revolve_flip_direction_reverses_to_object_and_angle_sweeps() {
     use solidcraft_doc::FeatureKind;
     let point_at = |deg: f64| {
         let r = deg.to_radians();
-        [12.5 * r.det_cos(), 12.5 * r.det_sin(), 2.5]
+        [12.5 * r.det_cos(), 12.5 * r.det_sin(), -2.5]
     };
     let contains = |s: &Session, p: [f64; 3]| {
         s.model.state().bodies.iter().any(|b| b.body.classify_point(Vec3::from(p)).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside))
@@ -8756,7 +8756,7 @@ fn revolve_flip_direction_reverses_to_object_and_angle_sweeps() {
         let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         run(&mut s, "solid.cylinder", json!({"base": [14.0 * c, 14.0 * sn, -5.0], "radius": 4.0, "height": 15.0, "body_name": "Post"}));
         let post_v = PI * 16.0 * 15.0;
-        let to = [14.0 * c - 4.0 * c, 14.0 * sn - 4.0 * sn, 2.0];
+        let to = [14.0 * c - 4.0 * c, 14.0 * sn - 4.0 * sn, -2.5];
 
         run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": to, "operation": "new", "body_name": "Short"}));
         assert!(volume(&mut s) - post_v < ring_turned(45.0), "short arc stops before 45°");
