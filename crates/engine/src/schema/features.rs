@@ -353,6 +353,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
+    /// Reverse the sweep direction (turns the other way round the axis: takes the complement for
+    /// `to`, or sweeps the negative side for `angle` / `angle2`). Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub flip: Option<bool>,
     /// The sketch to revolve, by id or name. Default: the active sketch, else the last one.
     /// Ignored when `face` is given.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

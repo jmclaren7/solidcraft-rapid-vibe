@@ -8682,6 +8682,117 @@ fn revolve_two_sides_130_and_40_builds_like_40_and_130() {
     }
 }
 
+/// Revolve `flip: true` turns the other way round the axis (#30753):
+/// - To Object (point): sweeps the complementary arc (43.3° instead of 316.7°, and vice versa).
+/// - To Object (plane through axis): meets the other half of the plane first and follows parameters,
+///   save/reload, and `timeline.edit`.
+/// - To Object (curved face): wraps the other way around to the far side of the target body.
+/// - Angle / Two Sides: reverses side 1 and side 2; invalid `flip` values are refused.
+#[test]
+fn revolve_flip_direction_reverses_to_object_and_angle_sweeps() {
+    use solidcraft_doc::FeatureKind;
+    let point_at = |deg: f64| {
+        let r = deg.to_radians();
+        [12.5 * r.det_cos(), 12.5 * r.det_sin(), -2.5]
+    };
+    let contains = |s: &Session, p: [f64; 3]| {
+        s.model.state().bodies.iter().any(|b| b.body.classify_point(Vec3::from(p)).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside))
+    };
+
+    // 1. To Object (point): complementary arcs on either side of the profile.
+    {
+        let (mut probe, towards_y) = revolve_reference_ring();
+        let forward = if towards_y { 1.0 } else { -1.0 };
+        let short = 43.3_f64;
+        let target = point_at(-short * forward);
+
+        run(&mut probe, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": target, "name": "Turn"}));
+        assert!(rel(volume(&mut probe), ring_turned(360.0 - short)) < 1e-6, "unflipped takes the long 316.7° arc: {}", volume(&mut probe));
+        assert!(contains(&probe, point_at(180.0)));
+        assert!(!contains(&probe, point_at(-short * 0.5 * forward)));
+
+        let (mut flipped, _) = revolve_reference_ring();
+        run(&mut flipped, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": target, "flip": true, "name": "Turn"}));
+        assert!(rel(volume(&mut flipped), ring_turned(short)) < 1e-6, "flipped takes the short 43.3° arc: {}", volume(&mut flipped));
+        assert!(contains(&flipped, point_at(-short * 0.5 * forward)));
+        assert!(!contains(&flipped, point_at(180.0)));
+
+        // A target in the forward quadrant flipped takes the complementary long arc.
+        let (mut fwd_flipped, _) = revolve_reference_ring();
+        run(&mut fwd_flipped, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": point_at(short * forward), "flip": true}));
+        assert!(rel(volume(&mut fwd_flipped), ring_turned(360.0 - short)) < 1e-6, "{}", volume(&mut fwd_flipped));
+    }
+
+    // 2. To Object (plane through axis): follows parameter updates, save/open, and timeline.edit.
+    {
+        let (mut s, towards_y) = revolve_reference_ring();
+        let id = run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"plane": "Wall"}, "flip": true, "name": "Turn"}))["feature"]
+            .clone();
+        let flipped_deg = |a: f64| 180.0 - turn_to_wall(towards_y, a);
+        assert!(rel(volume(&mut s), ring_turned(flipped_deg(60.0))) < 1e-6, "{}", volume(&mut s));
+
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let mut cold = Session::new(reopened);
+        for current in [&mut s, &mut cold] {
+            run(current, "parameters.change", json!({"name": "A", "expression": "30 deg"}));
+            assert!(rel(volume(current), ring_turned(flipped_deg(30.0))) < 1e-6, "{}", volume(current));
+        }
+
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"flip": false}}));
+        assert!(rel(volume(&mut s), ring_turned(turn_to_wall(towards_y, 30.0))) < 1e-6, "{}", volume(&mut s));
+        let FeatureKind::Revolve { to: Some(stored), flip, .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else {
+            panic!("revolve");
+        };
+        assert!(!flip);
+        let expected_y = if towards_y { 1.0 } else { -1.0 } * (30.0_f64.to_radians()).det_sin();
+        assert!((stored.0.y - expected_y).abs() < 1e-6 || (stored.0.y + expected_y).abs() < 1e-6, "{stored:?}");
+    }
+
+    // 3. To Object (curved cylinder face): flipped wraps the other way around to the far side.
+    {
+        let (mut s, towards_y) = revolve_reference_ring();
+        let forward = if towards_y { 1.0 } else { -1.0 };
+        let deg: f64 = 45.0 * forward;
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
+        run(&mut s, "solid.cylinder", json!({"base": [14.0 * c, 14.0 * sn, -5.0], "radius": 4.0, "height": 15.0, "body_name": "Post"}));
+        let post_v = PI * 16.0 * 15.0;
+        let to = [14.0 * c - 4.0 * c, 14.0 * sn - 4.0 * sn, -2.5];
+
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": to, "operation": "new", "body_name": "Short"}));
+        assert!(volume(&mut s) - post_v < ring_turned(45.0), "short arc stops before 45°");
+        run(&mut s, "edit.undo", json!({}));
+
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": to, "flip": true, "operation": "new", "body_name": "Long"}));
+        let long_v = volume(&mut s) - post_v;
+        assert!(long_v > ring_turned(270.0) && long_v < ring_turned(330.0), "flipped wraps around to far side: {long_v}");
+        assert!(contains(&s, point_at(180.0)));
+        assert!(contains(&s, point_at(-45.0 * forward)));
+    }
+
+    // 4. Angle (One Side & Two Sides) with flip, plus invalid flip param rejection.
+    {
+        let (mut s, towards_y) = revolve_reference_ring();
+        let forward = if towards_y { 1.0 } else { -1.0 };
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "60 deg", "flip": true}));
+        assert!(rel(volume(&mut s), ring_turned(60.0)) < 1e-6);
+        assert!(contains(&s, point_at(-30.0 * forward)));
+        assert!(!contains(&s, point_at(30.0 * forward)));
+
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "60 deg", "angle2": "30 deg", "flip": true}));
+        assert!(rel(volume(&mut s), ring_turned(90.0)) < 1e-6);
+        assert!(contains(&s, point_at(-45.0 * forward)));
+        assert!(contains(&s, point_at(15.0 * forward)));
+        assert!(!contains(&s, point_at(45.0 * forward)));
+        assert!(!contains(&s, point_at(-75.0 * forward)));
+
+        for bad_flip in [json!("yes"), json!(1), json!(null)] {
+            let err = s.execute("solid.revolve", &json!({"sketch": "S", "axis": "Z", "angle": "60 deg", "flip": bad_flip})).unwrap_err();
+            assert!(err.to_string().contains("flip"), "{bad_flip}: {err}");
+        }
+    }
+}
+
 /// A through cut along a cubic sketch spline keeps one curved wall, which Shell can offset.
 #[test]
 fn a_sketch_spline_cut_keeps_one_wall_and_shells_at_two_mm() {

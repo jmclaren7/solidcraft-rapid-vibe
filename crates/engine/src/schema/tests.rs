@@ -1307,6 +1307,10 @@ fn revolve_keywords_match_the_handler() {
         assert_eq!(parse::<RevolveConventionParam>(v.clone()).is_some(), accepted, "{v}");
     }
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
+    for (v, accepted) in [(json!(true), true), (json!(false), true), (json!(null), false), (json!("yes"), false)] {
+        let p = json!({"axis": "Y", "flip": v});
+        assert_eq!(parse::<super::features::RevolveParams>(p).is_some(), accepted, "flip={v}");
+    }
 }
 
 /// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a

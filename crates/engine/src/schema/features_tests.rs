@@ -126,6 +126,7 @@ fn schemas_and_the_key_check_agree() {
             "face",
             "face_body",
             "fixed",
+            "flip",
             "join_profile_arcs",
             "join_profile_curves",
             "keep_removed",

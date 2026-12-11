@@ -531,3 +531,57 @@ fn to_object_takes_a_parts_origin_plane_and_edit_shows_it_again() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
 }
+
+#[test]
+fn reversed_to_object_and_angle_handles_update_canvas_and_keep_positive_angles() {
+    // 1. To Object (point & plane): Reverse Direction flips the Sweep badge and geometry.
+    {
+        let mut h = fixture(Harness::new(), json!({"to":[0,2,12]}));
+        open(&mut h);
+        assert!(h.widget("Sweep 90.0°").is_some());
+        h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+        h.frames(4);
+        assert!(h.widget("Sweep -270.0°").is_some(), "flipped point sweep badge");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!((volume(&h) - expected_volume(270.0)).abs() < 0.05, "{}", volume(&h));
+
+        let (_, _) =
+            revolve_to(&mut h, crate::viewport::Hit::Plane { name: "YZ".into(), point: cad_values::Vec3::new(0.0, 2.0, 12.0), feature: None });
+        assert!(h.widget("Sweep -90.0°").is_some(), "flipped plane sweep badge");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!((volume(&h) - expected_volume(90.0)).abs() < 0.05, "{}", volume(&h));
+    }
+
+    // 2. Angle (One Side) with flip=true: handle sits at -90° and drags keep positive angle text.
+    {
+        let mut h = fixture(Harness::new(), json!({"angle":"90 deg","flip":true}));
+        open(&mut h);
+        handle_at(&mut h, "revolve", at_angle(-90.0));
+        h.step(&json!({"drag":[{"handle":"revolve"},{"world":at_angle(-60.0)}]})).unwrap();
+        let crate::dialogs::Kind::Revolve { angle: entered, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("revolve") };
+        assert_eq!(entered, "60 deg");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert_eq!(angle(&h), "60 deg");
+        assert!((volume(&h) - expected_volume(60.0)).abs() < 0.03);
+        let bounds = h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds();
+        assert!(bounds.max.z < 1e-6 && bounds.min.z < -10.0, "{bounds:?}");
+    }
+
+    // 3. Two Sides with flip=true: primary handle at -60°, secondary handle at +30°.
+    {
+        let mut h = fixture(Harness::new(), json!({"angle":"60 deg","angle2":"30 deg","flip":true}));
+        open(&mut h);
+        handle_at(&mut h, "revolve", at_angle(-60.0));
+        handle_at(&mut h, "revolve2", at_angle(30.0));
+        h.step(&json!({"drag":[{"handle":"revolve"},{"world":at_angle(-45.0)}]})).unwrap();
+        h.step(&json!({"drag":[{"handle":"revolve2"},{"world":at_angle(45.0)}]})).unwrap();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        let FeatureKind::Revolve { angle: a1, angle2: a2, flip, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else {
+            panic!("revolve");
+        };
+        assert!(*flip);
+        assert_eq!(a1, "45 deg");
+        assert_eq!(a2.as_deref(), Some("45 deg"));
+        assert!((volume(&h) - expected_volume(90.0)).abs() < 0.03);
+    }
+}

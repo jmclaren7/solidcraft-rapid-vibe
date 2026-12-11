@@ -120,6 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "direction?: symmetric (angle split either side, independent of axis direction); ",
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
             "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis is refused), {construct_point: name}; ",
+            "flip?: bool (reverse the sweep direction: turn the other way round the axis, taking the complement for `to`, or sweeping the negative side for `angle` / `angle2`); ",
             "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
@@ -2703,6 +2704,11 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(parts) = cut_scope(s, &p, operation, sketch, face_body, cmd)? {
         p.to_mut()["participants"] = json!(parts);
     }
+    let flip = match p.get("flip") {
+        None => false,
+        Some(Value::Bool(flip)) => *flip,
+        Some(_) => return Err(bad(cmd, "`flip` must be a boolean")),
+    };
     let kind = FeatureKind::Revolve {
         sketch: SketchId(sketch),
         profiles,
@@ -2717,6 +2723,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         join_profile_curves,
         to,
         to_ref,
+        flip,
     };
     add_feature(s, &p, kind)
 }
