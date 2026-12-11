@@ -184,6 +184,42 @@ fn a_saved_view_is_its_camera_and_a_standard_view_is_unchanged() {
     assert_differs(&iso, &top, "iso and top");
 }
 
+/// #30302: views saved under standard view names (`Top`, `top`, `iso`, `Home`) restore their own
+/// camera in both `snapshot --view` and the MCP `screenshot` tool.
+#[test]
+fn views_saved_under_standard_names_win_over_standard_views() {
+    if !gpu() {
+        return;
+    }
+    let dir = Scratch::new();
+    let cam_top_upper = json!({"target": [20, 0, 0], "yaw": 0.5, "pitch": 0.3, "distance": 120});
+    let cam_top_lower = json!({"target": [20, 0, 0], "yaw": -0.9, "pitch": -0.35, "distance": 140});
+    let cam_iso = json!({"target": [20, 0, 0], "yaw": 1.3, "pitch": 0.15, "distance": 110});
+    let cam_home = json!({"target": [20, 0, 0], "yaw": -0.4, "pitch": 0.45, "distance": 130});
+    let script = dir.script(
+        "shadow.json",
+        &[
+            json!({"command": "view.save", "params": {"name": "Top", "camera": cam_top_upper}}),
+            json!({"command": "view.save", "params": {"name": "top", "camera": cam_top_lower}}),
+            json!({"command": "view.save", "params": {"name": "iso", "camera": cam_iso}}),
+            json!({"command": "view.save", "params": {"name": "Home", "camera": cam_home}}),
+        ],
+    );
+    let plain = dir.script("plain.json", &[]);
+    let std_top = dir.snapshot(&plain, "std-top.png", &["--view", "top"]);
+
+    for (name, cam, tag) in
+        [("Top", &cam_top_upper, "top-upper"), ("top", &cam_top_lower, "top-lower"), ("iso", &cam_iso, "iso"), ("Home", &cam_home, "home")]
+    {
+        let expected = dir.snapshot(&plain, &format!("expected-{tag}.png"), &["--camera", &cam.to_string()]);
+        let snap = dir.snapshot(&script, &format!("snap-{tag}.png"), &["--view", name]);
+        let mcp = dir.mcp(&script, &format!("mcp-{tag}.png"), json!({"view": name}));
+        assert_same(&snap, &expected, &format!("snapshot --view {name}"));
+        assert_same(&mcp, &expected, &format!("screenshot view {name}"));
+        assert_differs(&snap, &std_top, &format!("{name} differs from standard top"));
+    }
+}
+
 /// A script that applies a view itself (as an MCP `execute` of `view.apply` does) sets the camera
 /// of its snapshot; `--view` and `--camera` still decide when given.
 #[test]

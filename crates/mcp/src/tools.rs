@@ -3904,13 +3904,24 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             apply(b, json!({"camera": c}))?;
         }
         (Some(v), None) if VIEWS.contains(&v) => {
-            b.call("ui.view", json!({"view": v}))?;
-            // Turning to a standard view also frames the model (like a axis view click).
-            if v != "fit" && v != "home" {
-                b.call("ui.view", json!({"view": "fit"}))?;
+            let has_saved = b
+                .call("engine.execute", json!({"command": "view.list", "params": {}}))
+                .ok()
+                .and_then(|r| {
+                    r.get("views").and_then(Value::as_array).map(|views| views.iter().any(|x| x.get("name").and_then(Value::as_str) == Some(v)))
+                })
+                .unwrap_or(false);
+            if has_saved {
+                apply(b, json!({"view": v}))?;
+            } else {
+                b.call("ui.view", json!({"view": v}))?;
+                // Turning to a standard view also frames the model (like a axis view click).
+                if v != "fit" && v != "home" {
+                    b.call("ui.view", json!({"view": "fit"}))?;
+                }
             }
         }
-        // A saved named view.
+        // A saved named view (or any case variation of a standard view, handled by `view.apply`).
         (Some(v), None) => {
             apply(b, json!({"view": v}))?;
         }

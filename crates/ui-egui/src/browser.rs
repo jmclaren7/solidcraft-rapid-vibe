@@ -3048,7 +3048,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::View(name.clone()), r.name_at());
         } else if r.double {
-            restore_view(app, &name);
+            restore_saved_view(app, &name);
         } else if r.clicked {
             app.tree.picked_view = Some(name.clone());
         }
@@ -3158,9 +3158,8 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
     }
 }
 
-/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
-/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
-/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
+/// Turn the camera to the saved view called `name`, by its own camera, animated. The camera is
+/// set as `view.apply` sets it.
 pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
     let frame = app.session.doc.view_frame;
     let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
@@ -3182,7 +3181,7 @@ pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
 pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let saved = app.session.doc.named_views.iter().any(|v| v.name == name);
     vec![
-        Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
+        Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name, "saved": saved })),
         Item::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on_if(saved),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on_if(saved),

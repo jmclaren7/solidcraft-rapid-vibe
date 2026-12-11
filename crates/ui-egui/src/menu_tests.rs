@@ -1903,6 +1903,47 @@ fn named_views_save_restore_rename_and_delete() {
     assert!(app.cam_anim.is_some());
 }
 
+/// #30302: a saved view named `Top` restores its own camera from its Browser context menu and
+/// saved Restore View chooser entry, while the standard `Top` entry in Restore View keeps
+/// restoring the standard top view.
+#[test]
+fn saved_views_named_like_standard_views_restore_their_own_camera() {
+    let mut app = sample_app();
+    app.cam.yaw = 0.55;
+    app.cam.pitch = 0.25;
+    app.cam.distance = 320.0;
+    let saved = app.cam;
+    crate::browser::save_view(&mut app, Some("Top")).unwrap();
+
+    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    let mut std_top = app.cam;
+    std_top.set_view(solidcraft_viewport::StandardView::Top);
+
+    // Context menu on the saved view `Top` restores the saved camera.
+    let items = context_menu::items(&app, &Target::NamedView { name: "Top".into() });
+    context_menu::run_item(&mut app, &find(&items, "Restore"), pos2(0.0, 0.0));
+    assert_eq!(app.cam_anim.map(|a| a.to), Some(saved), "context menu Restore uses saved camera");
+
+    // In the Restore View chooser, the standard `Top` row still turns to the standard top view,
+    // while the saved `Top` row restores the saved camera.
+    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    let chooser = context_menu::items(&app, &Target::RestoreView);
+    let standard_top = chooser
+        .iter()
+        .find(|i| i.label == "Top" && i.params.as_ref().and_then(|p| p.get("saved")).and_then(serde_json::Value::as_bool) != Some(true))
+        .expect("standard Top item");
+    context_menu::run_item(&mut app, standard_top, pos2(0.0, 0.0));
+    assert_eq!(app.cam_anim.map(|a| (a.to.yaw, a.to.pitch)), Some((std_top.yaw, std_top.pitch)), "standard Top item restores standard top");
+
+    app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    let saved_top = chooser
+        .iter()
+        .find(|i| i.label == "Top" && i.params.as_ref().and_then(|p| p.get("saved")).and_then(serde_json::Value::as_bool) == Some(true))
+        .expect("saved Top item");
+    context_menu::run_item(&mut app, saved_top, pos2(0.0, 0.0));
+    assert_eq!(app.cam_anim.map(|a| a.to), Some(saved), "saved Top item restores saved camera");
+}
+
 #[test]
 fn units_menu_changes_the_design_units_and_new_designs_take_the_preference() {
     let mut app = sample_app();

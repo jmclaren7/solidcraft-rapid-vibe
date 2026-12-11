@@ -160,7 +160,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in (as ui.camera and the view commands give it; null or missing: the design's current frame); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name (exact saved name wins over a standard view); or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in (as ui.camera and the view commands give it; null or missing: the design's current frame); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
     ),
     CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
         .icon("camera")
@@ -2099,24 +2099,22 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
             let cam = applied_camera_form(c).map_err(|e| bad(cmd, e))?;
             if has_frame(c) { cam.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam } }
         }
-        (Some(name), None) => match crate::view::home_view(s).filter(|_| name.eq_ignore_ascii_case("home")) {
-            // The design's own Home view, when it keeps one (#19972).
-            Some(home) => home,
-            // Standard view names come first, as in the browser's Named Views folder.
-            None => match solidcraft_viewport::StandardView::parse(name) {
-                Some(sv) => {
-                    let mut c = crate::view::home_camera(s)?;
-                    c.set_view(sv);
-                    c.fit(&solidcraft_render::view_bounds(&crate::view::bounds(s)?));
-                    c
-                }
-                None => s
-                    .doc
-                    .named_views
-                    .iter()
-                    .find(|v| v.name == name)
-                    .map(|v| camera_of(v).in_frame(s.doc.view_frame))
-                    .ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?,
+        (Some(name), None) => match s.doc.named_views.iter().find(|v| v.name == name) {
+            // Saved named views win on an exact name match so views saved under standard view
+            // names (such as `Top`, `front`, `iso`, or `Home`) restore their saved camera (#30302).
+            Some(v) => camera_of(v).in_frame(s.doc.view_frame),
+            None => match crate::view::home_view(s).filter(|_| name.eq_ignore_ascii_case("home")) {
+                // The design's own Home view, when it keeps one (#19972).
+                Some(home) => home,
+                None => match solidcraft_viewport::StandardView::parse(name) {
+                    Some(sv) => {
+                        let mut c = crate::view::home_camera(s)?;
+                        c.set_view(sv);
+                        c.fit(&solidcraft_render::view_bounds(&crate::view::bounds(s)?));
+                        c
+                    }
+                    None => return Err(bad(cmd, format!("no named view `{name}`"))),
+                },
             },
         },
     };
@@ -5286,6 +5284,54 @@ mod tests {
         assert!(crate::view::home_view(&s).is_some(), "reset is one undo step");
         run(&mut s, "edit.undo", json!({}));
         assert!(s.doc.home_view.is_none(), "set is one undo step");
+    }
+
+    /// #30302: views saved or renamed to standard view names (`Top`, `top`, `TOP`, `front`,
+    /// `iso`, `isometric`, `Home`, `home`) restore their saved camera on an exact name match, while
+    /// non-matching names still resolve to `view.set_home` or the standard view.
+    #[test]
+    fn saved_views_under_standard_names_restore_their_own_camera() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 40, "corner": [-50, -30, 0]}));
+        let cases = [
+            ("Top", 0.50, 0.30, 500.0),
+            ("top", 0.70, -0.20, 420.0),
+            ("TOP", -0.40, 0.15, 360.0),
+            ("front", 1.10, 0.10, 300.0),
+            ("iso", -1.20, -0.35, 280.0),
+            ("isometric", 0.25, 0.45, 330.0),
+            ("Home", 0.90, -0.10, 410.0),
+        ];
+        for (name, yaw, pitch, distance) in cases {
+            run(&mut s, "view.save", json!({"name": name, "camera": {"target": [0, 0, 20], "yaw": yaw, "pitch": pitch, "distance": distance}}));
+        }
+        assert_eq!(run(&mut s, "view.list", json!({}))["views"].as_array().unwrap().len(), cases.len());
+        for (name, yaw, pitch, distance) in cases {
+            let applied = run(&mut s, "view.apply", json!({"view": name}))["camera"].clone();
+            assert_eq!(
+                (applied["yaw"].as_f64(), applied["pitch"].as_f64(), applied["distance"].as_f64()),
+                (Some(yaw), Some(pitch), Some(distance)),
+                "{name}: {applied}"
+            );
+        }
+        // Standard views without an exact saved match still frame the model, and `home` still
+        // honours `view.set_home` until a view named `"home"` itself is saved.
+        let std_back = run(&mut s, "view.apply", json!({"view": "back"}))["camera"].clone();
+        assert!((std_back["yaw"].as_f64().unwrap() - std::f64::consts::PI).abs() < 1e-9, "{std_back}");
+        run(&mut s, "view.set_home", json!({"camera": {"target": [0, 0, 20], "yaw": 0.15, "pitch": -0.25, "distance": 250}}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "home"}))["camera"]["yaw"], json!(0.15));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "Home"}))["camera"]["yaw"], json!(0.90));
+        run(&mut s, "view.save", json!({"name": "home", "camera": {"target": [0, 0, 20], "yaw": 0.65, "pitch": 0.2, "distance": 290}}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "home"}))["camera"]["yaw"], json!(0.65));
+        run(&mut s, "view.delete", json!({"view": "home"}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "home"}))["camera"]["yaw"], json!(0.15));
+
+        // Renaming a custom view onto a standard name also makes it restorable by that name.
+        run(&mut s, "view.save", json!({"name": "Plan", "camera": {"target": [0, 0, 20], "yaw": -0.8, "pitch": 0.2, "distance": 340}}));
+        run(&mut s, "view.rename", json!({"view": "Plan", "name": "Right"}));
+        assert_eq!(run(&mut s, "view.apply", json!({"view": "Right"}))["camera"]["yaw"], json!(-0.8));
+        let std_right = run(&mut s, "view.apply", json!({"view": "right"}))["camera"].clone();
+        assert!((std_right["yaw"].as_f64().unwrap() + std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{std_right}");
     }
 
     #[test]
