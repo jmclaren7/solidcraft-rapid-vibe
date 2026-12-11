@@ -271,6 +271,29 @@ pub fn off_cylinder_face(
     (len(v - axis * along) - radius).abs() + (start - along).max(along - end).max(0.0)
 }
 
+/// The shared centre of circular edges bounding a planar face with normal `normal` when every
+/// circle's axis is parallel to `normal` (`|axis · normal| >= 1 - 1e-6`) and every centre lies
+/// within `tol` of the first. `None` when `circles` is empty or any edge fails either check.
+#[must_use]
+pub fn concentric_circle_center(
+    normal: UnitVec3,
+    tol: f64,
+    circles: impl IntoIterator<Item = (Vec3, UnitVec3)>,
+) -> Option<Vec3> {
+    let mut centre = None;
+    for (center, axis) in circles {
+        if dot(axis.vec(), normal.vec()).abs() < 1.0 - 1e-6 {
+            return None;
+        }
+        match centre {
+            None => centre = Some(center),
+            Some(c) if dist(center, c) <= tol => {}
+            Some(_) => return None,
+        }
+    }
+    centre
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +385,26 @@ mod tests {
             &Surf::torus(XY, 5.0 + 1e-3, 1.0, true).expect("a torus"),
             1e-9
         ));
+    }
+
+    #[test]
+    fn concentric_circle_center_accepts_coaxial_rings_and_rejects_tilted_or_offset_ones() {
+        let z = UnitVec3::Z;
+        let x = UnitVec3::X;
+        let c = Vec3::new(3.0, -4.0, 5.0);
+        assert_eq!(concentric_circle_center(z, 1e-6, []), None);
+        assert_eq!(
+            concentric_circle_center(z, 1e-6, [(c, -z), (c, z)]),
+            Some(c)
+        );
+        assert_eq!(
+            concentric_circle_center(z, 1e-6, [(c, z), (c + Vec3::new(1e-7, 0.0, 0.0), z)]),
+            Some(c)
+        );
+        assert_eq!(concentric_circle_center(z, 1e-6, [(c, x)]), None);
+        assert_eq!(
+            concentric_circle_center(z, 1e-6, [(c, z), (c + Vec3::new(1e-3, 0.0, 0.0), z)]),
+            None
+        );
     }
 }

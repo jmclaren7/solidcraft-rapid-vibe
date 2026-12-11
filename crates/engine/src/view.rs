@@ -10,7 +10,8 @@ use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
+use solidcraft_viewport::surface::OpaqueSurface;
+use solidcraft_viewport::{AnalysisMode, Camera, FaceTurn, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{grid_ext, grid_step};
@@ -254,6 +255,31 @@ pub fn surface_types_face_colors(
             Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))
         })
         .collect()
+}
+
+/// The axis a face of `body` was turned about, as [`FaceTurn`] takes it: its cylinder's, cone's
+/// or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a boss's
+/// top) the normal through that centre, or for a sphere its centre and world Z (`sphere: true`,
+/// rings of latitude with one groove direction all over). `None` for other faces.
+#[must_use]
+pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<FaceTurn> {
+    use solidcraft_kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
+    match face_surface(body, face)? {
+        FaceSurface::Cylinder { origin, axis, .. } => Some(FaceTurn { at: origin.to_f32(), along: axis.vec().to_f32(), sphere: false }),
+        FaceSurface::Cone { apex, axis, .. } => Some(FaceTurn { at: apex.to_f32(), along: axis.vec().to_f32(), sphere: false }),
+        FaceSurface::Torus { center, axis, .. } => Some(FaceTurn { at: center.to_f32(), along: axis.vec().to_f32(), sphere: false }),
+        FaceSurface::Plane { normal, .. } => {
+            let tol = (body.size() * 1e-6).max(1e-6);
+            let mut circles = Vec::new();
+            for edge in face_edge_indices(body, face) {
+                let circle = edge_circle(body, edge)?;
+                circles.push((circle.center, circle.axis));
+            }
+            let centre = cad_geom::surf::concentric_circle_center(normal, tol, circles)?;
+            Some(FaceTurn { at: centre.to_f32(), along: normal.vec().to_f32(), sphere: false })
+        }
+        FaceSurface::Sphere { center, .. } => Some(FaceTurn { at: center.to_f32(), along: [0.0, 0.0, 1.0], sphere: true }),
+    }
 }
 
 /// Pre-warms the display meshes of unmeshed visible bodies in parallel so framing a large assembly
@@ -1481,10 +1507,32 @@ fn build_scene(
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let face_turns = if !selected
+            && !s.surface_types
+            && s.colored_components.is_none()
+            && (finish.is_some_and(OpaqueSurface::is_brushed)
+                || face_colors.iter().any(|(_, _, surface)| surface.is_some_and(OpaqueSurface::is_brushed)))
+        {
+            let face_surfaces: std::collections::HashMap<u32, Option<OpaqueSurface>> =
+                face_colors.iter().map(|(f, _, surface)| (*f, *surface)).collect();
+            (0..body.body.face_count())
+                .filter_map(|f| {
+                    let idx = u32::try_from(f).ok()?;
+                    let surface = face_surfaces.get(&idx).copied().unwrap_or(finish);
+                    if !surface.is_some_and(OpaqueSurface::is_brushed) {
+                        return None;
+                    }
+                    Some((idx, face_turn(&body.body, f)?))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         sc.meshes.push(SceneMesh {
             mesh: Arc::clone(&mesh),
             color,
             face_colors,
+            face_turns,
             finish,
             opacity,
             shown,
@@ -2654,6 +2702,71 @@ mod tests {
         assert_eq!(sc1.meshes.len(), sc2.meshes.len());
         assert_eq!(sc1.lines.len(), sc2.lines.len());
         assert!(s.world_state().unwrap().bodies.iter().all(|body| body.cached_mesh().is_some()));
+    }
+
+    #[test]
+    fn face_turn_finds_turned_axes_and_spheres_only() {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"center": [3, -4, 5], "diameter": 20, "body_name": "Ball", "operation": "new"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 12, "height": 8, "corner": [40, 0, 0], "body_name": "Box", "operation": "new"}))
+            .unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30, "base": [80, 15, 0], "body_name": "Cyl", "operation": "new"})).unwrap();
+
+        let state = s.world_state().unwrap();
+        let body = |name: &str| &state.bodies.iter().find(|b| b.name == name).unwrap().body;
+
+        let ball = body("Ball");
+        let t = face_turn(ball, 0).expect("a sphere has a turn axis");
+        assert!(t.sphere);
+        assert_eq!(t.at, [3.0, -4.0, 5.0]);
+        assert_eq!(t.along, [0.0, 0.0, 1.0]);
+
+        let box_body = body("Box");
+        for f in 0..box_body.face_count() {
+            assert!(face_turn(box_body, f).is_none(), "rectangular face {f} has no turn axis");
+        }
+
+        let cyl = body("Cyl");
+        assert!(cyl.face_count() >= 3);
+        for f in 0..cyl.face_count() {
+            let t = face_turn(cyl, f).expect("cylinder wall and circular end caps each have a turn axis");
+            assert!(!t.sphere, "cylinder face {f} is not a sphere");
+            assert!((t.at[0] - 80.0).abs() < 1e-3 && (t.at[1] - 15.0).abs() < 1e-3, "face {f}: {t:?}");
+            assert!(t.along[2].abs() > 0.999, "face {f}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn scene_carries_face_turns_for_brushed_spheres_and_placed_copies() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("solid.sphere", &json!({"center": [0, 0, 0], "diameter": 20, "body_name": "Ball", "operation": "new"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let copy = s.execute("occurrence.copy", &json!({"component": "Part", "translate": [40, 10, 0]})).unwrap()["occurrence"].clone();
+        s.execute("occurrence.move", &json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+
+        let cam = home_camera(&s).unwrap();
+        let plain = scene(&s, &cam).unwrap();
+        assert_eq!(plain.meshes.len(), 2);
+        assert!(plain.meshes.iter().all(|m| m.face_turns.is_empty()), "unbrushed bodies carry no face turns");
+
+        s.execute("appearance.assign", &json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+        let brushed = scene(&s, &cam).unwrap();
+        assert_eq!(brushed.meshes.len(), 2);
+        let mut centres: Vec<[f32; 3]> = brushed
+            .meshes
+            .iter()
+            .map(|m| {
+                assert_eq!(m.face_turns.len(), 1, "each sphere mesh carries its turn axis");
+                let (face, turn) = m.face_turns[0];
+                assert_eq!(face, 0);
+                assert!(turn.sphere);
+                turn.at
+            })
+            .collect();
+        centres.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert!(centres[0].iter().all(|c| c.abs() < 1e-3), "{centres:?}");
+        assert!((centres[1][0] - 40.0).abs() < 1e-3 && centres[1][1].abs() < 1e-3 && (centres[1][2] - 10.0).abs() < 1e-3, "{centres:?}");
     }
 }
 

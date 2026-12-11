@@ -288,9 +288,17 @@ fn vs_tri_inst(
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
     o.wp = wp;
-    // shortcut: no turn axis (a copy's brushing picks a world axis), since the palette's axis is
-    // in the first copy's frame; move it from the definition's frame if copies of turned metal
-    // parts need rings.
+    let t = turn_of(c);
+    if (t.at.w > 0.5) {
+        let tq = vec4<f32>(t.at.xyz, 1.0);
+        let tat = placed_by(m, vec3<f32>(dot(r0, tq), dot(r1, tq), dot(r2, tq)));
+        let talong = vec3<f32>(dot(r0.xyz, t.along), dot(r1.xyz, t.along), dot(r2.xyz, t.along));
+        o.turn_at = vec4<f32>(tat, t.at.w);
+        o.turn_along = turned_by(m, talong);
+    } else {
+        o.turn_at = vec4<f32>(0.0);
+        o.turn_along = vec3<f32>(0.0);
+    }
     return o;
 }
 
@@ -305,6 +313,8 @@ struct FOut {
     @location(0) rp: vec3<f32>,
     @location(1) c: vec4<f32>,
     @location(2) @interpolate(flat) h: u32,
+    @location(3) @interpolate(flat) turn_at: vec4<f32>,
+    @location(4) @interpolate(flat) turn_along: vec3<f32>,
 };
 
 @vertex
@@ -319,12 +329,24 @@ fn vs_tri_inst_flat(
     let q = vec4<f32>(p, 1.0);
     let c = word & ~HOVER_FLAG;
     let e = palette_entry(c);
-    let wp = placed_by(placement_motion(s, e), vec3<f32>(dot(r0, q), dot(r1, q), dot(r2, q)));
+    let m = placement_motion(s, e);
+    let wp = placed_by(m, vec3<f32>(dot(r0, q), dot(r1, q), dot(r2, q)));
     var o: FOut;
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.rp = wp - u.eye.xyz;
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    let t = turn_of(c);
+    if (t.at.w > 0.5) {
+        let tq = vec4<f32>(t.at.xyz, 1.0);
+        let tat = placed_by(m, vec3<f32>(dot(r0, tq), dot(r1, tq), dot(r2, tq)));
+        let talong = vec3<f32>(dot(r0.xyz, t.along), dot(r1.xyz, t.along), dot(r2.xyz, t.along));
+        o.turn_at = vec4<f32>(tat, t.at.w);
+        o.turn_along = turned_by(m, talong);
+    } else {
+        o.turn_at = vec4<f32>(0.0);
+        o.turn_along = vec3<f32>(0.0);
+    }
     return o;
 }
 
@@ -342,6 +364,8 @@ fn flat_fragment(i: FOut, front: bool) -> TOut {
     o.c = i.c;
     o.h = i.h;
     o.wp = i.rp + u.eye.xyz;
+    o.turn_at = i.turn_at;
+    o.turn_along = i.turn_along;
     return o;
 }
 

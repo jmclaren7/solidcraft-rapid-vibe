@@ -939,6 +939,12 @@ impl ModelBody {
         }
     }
 
+    /// The body whose display cells [`ModelBody::mesh_in_place`] returns, in that mesh's own
+    /// coordinate frame: for a rigidly placed copy its definition's body, else `&self.body`.
+    pub fn definition_body(&self) -> &Body {
+        self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body)
+    }
+
     /// The box of [`ModelBody::mesh`] without making a placement's moved copy: the shared mesh's
     /// points, moved. Worked out once (the background mesher works it out ahead, so framing a
     /// large design reads it).

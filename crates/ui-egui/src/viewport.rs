@@ -2894,6 +2894,7 @@ struct CopyLook {
     face_classes: std::sync::Arc<[crate::gpu::TriClass]>,
     look_of: std::sync::Arc<[u32]>,
     looks: std::sync::Arc<[(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)]>,
+    instance_material: crate::gpu::Material,
 }
 
 struct BodyDraw {
@@ -3258,8 +3259,8 @@ fn reindex_block(block: CachedBlock, draws: &[BodyDraw]) -> CachedBlock {
 /// The model scene's instanced meshes: imported reference meshes, shared triangles drawn more
 /// than once, and large bodies ([`INSTANCE_ALONE`]), with each body's placement.
 struct Instances {
-    /// Each candidate body's shared mesh, placement and eligibility for existing LODs, by name.
-    candidates: std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat, bool)>,
+    /// Each candidate body's shared mesh, placement, LOD eligibility, and complete `tri_face` flag, by name.
+    candidates: std::collections::HashMap<String, (std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat, bool, bool)>,
     /// The meshes drawn as instances, in the order their first placement came, by address.
     meshes: Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, crate::gpu::InstancedMesh)>,
     /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan.
@@ -3303,9 +3304,10 @@ impl Instances {
             candidates = placed
                 .into_iter()
                 .filter_map(|(name, always, (mesh, placement))| {
-                    let lod_eligible =
-                        mesh.triangles.len() >= INSTANCE_ALONE || uses.get(&(std::sync::Arc::as_ptr(&mesh) as usize)).is_some_and(|n| *n > 1);
-                    (always || lod_eligible).then_some((name, (mesh, placement, lod_eligible)))
+                    let tri_count = mesh.triangles.len();
+                    let lod_eligible = tri_count >= INSTANCE_ALONE || uses.get(&(std::sync::Arc::as_ptr(&mesh) as usize)).is_some_and(|n| *n > 1);
+                    let has_faces = mesh.tri_face.len() == tri_count;
+                    (always || lod_eligible).then_some((name, (mesh, placement, lod_eligible, has_faces)))
                 })
                 .collect();
         }
@@ -3339,7 +3341,7 @@ impl Instances {
         oit: bool,
         motion: u32,
     ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
-        let (mesh, m, lod_eligible) = self.candidates.get(&b.name)?.clone();
+        let (mesh, m, lod_eligible, _) = self.candidates.get(&b.name)?.clone();
         // A smaller single reference mesh formerly used the sorted CPU glass stream.
         if !lod_eligible && matches!(look, crate::gpu::InstanceLook::Glass | crate::gpu::InstanceLook::Faded) && !oit {
             return None;
@@ -3363,12 +3365,12 @@ impl Instances {
         oit: bool,
         motion: u32,
     ) -> Option<(std::sync::Arc<solidcraft_engine::geom::Mesh>, solidcraft_engine::doc::Mat)> {
-        let (mesh, m, _) = self.candidates.get(&b.name)?.clone();
+        let (mesh, m, _, has_faces) = self.candidates.get(&b.name)?.clone();
         // Glass parts sort on the CPU without order-independent blending: as the body itself.
         if !oit && looks.iter().any(|(_, l)| matches!(l, crate::gpu::InstanceLook::Glass | crate::gpu::InstanceLook::Faded)) {
             return None;
         }
-        if mesh.tri_face.len() != mesh.triangles.len() {
+        if !has_faces {
             return None;
         }
         let grouping = {
@@ -4224,7 +4226,15 @@ fn body_scene(
                 .placed_definition()
                 // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                 // its face slots: shared, they would name no motion, and a joint drag would leave it.
-                .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
+                // Edgeless, thickness-analysed or wireframe-isolated copies draw from their own
+                // triangles, not instances, so they take slots of their own too.
+                .filter(|_| {
+                    repeated_copy(app, b)
+                        && refined(app, b).is_none()
+                        && !s.doc.edgeless_bodies.contains(&b.name)
+                        && thickness_of(app, b).is_none()
+                        && !wire_ghost(app, b)
+                })
                 .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
             let slots = match copy {
                 Some((definition, look)) => {
@@ -4308,89 +4318,20 @@ fn body_scene(
         let finishes = !faded;
         let body_pbr = resolved.pbr.filter(|_| finishes && resolved.component.is_none() && opacity * display >= 0.999);
         arena.set_material(slots.body, finish(base, body_pbr));
-        arena.set_material(slots.instance, finish(base, body_pbr));
         let no_looks = std::collections::HashMap::new();
         let face_looks = if ghosted { &no_looks } else { &resolved.face_looks };
         let faces = b.body.face_count();
+        let closed = b.is_closed();
         // A face falls back to the body's own slot only when its face slots run short (the arena
         // full): only then do the copies' faces differ, each copy having a colour slot of its own.
-        let fallback = if slots.faces != u32::MAX && slots.face_capacity as usize >= faces { crate::gpu::PaletteIndex(u32::MAX) } else { slots.body };
-        let copy_key = copy.map(|(definition, look)| (definition, look, faded, fallback, slots.faces));
-        let CopyLook { face_colors, face_classes, look_of, looks } = match copy_key.and_then(|k| copy_looks.get(&k)) {
-            Some(made) => made.clone(),
-            None => {
-                let mut face_colors = Vec::with_capacity(faces);
-                let mut face_classes = Vec::with_capacity(faces);
-                // With faces in looks of their own: each face's look (faces alike in colour, class and
-                // finish share one) and, per look, the slot it is drawn in and how.
-                let mut look_of: Vec<u32> = Vec::new();
-                let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
-                let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
-                for f in 0..faces {
-                    let look = face_looks.get(&f);
-                    let color = look.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
-                    let opacity = look.map_or(opacity, |l| l.opacity);
-                    let (rgba, class) = if faded {
-                        (at_display(c4(color.gamma_multiply(0.35)), display), crate::gpu::TriClass::Faded)
-                    } else if opacity * display < 0.999 {
-                        let mut rgba = c4(color);
-                        rgba[3] = glass_alpha(opacity, display);
-                        (rgba, crate::gpu::TriClass::Glass)
-                    } else {
-                        (c4(color), crate::gpu::TriClass::Opaque)
-                    };
-                    let slot = slots.face(f);
-                    set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
-                    let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
-                    let mut material = finish(color, pbr);
-                    if brushed(&material) {
-                        material.turn = turn_axis(&b.body, f);
-                        material.sphere = matches!(
-                            solidcraft_engine::kernel::face_surface(&b.body, f),
-                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
-                        );
-                    }
-                    arena.set_material(slot, material);
-                    face_colors.push(slot);
-                    face_classes.push(class);
-                    if !face_looks.is_empty() {
-                        let key = (rgba, class, material);
-                        let at = match look_keys.iter().position(|k| *k == key) {
-                            Some(at) => at,
-                            None => {
-                                let drawn = match class {
-                                    crate::gpu::TriClass::Faded => crate::gpu::InstanceLook::Faded,
-                                    crate::gpu::TriClass::Glass => crate::gpu::InstanceLook::Glass,
-                                    _ => crate::gpu::InstanceLook::Opaque,
-                                };
-                                look_keys.push(key);
-                                looks.push((slot, drawn));
-                                looks.len() - 1
-                            }
-                        };
-                        look_of.push(at as u32);
-                    }
-                }
-                let made =
-                    CopyLook { face_colors: face_colors.into(), face_classes: face_classes.into(), look_of: look_of.into(), looks: looks.into() };
-                if let Some(k) = copy_key {
-                    copy_looks.insert(k, made.clone());
-                }
-                made
-            }
-        };
-        let closed = b.is_closed();
-        let class = plan_class(app, &face_classes);
+        let own_slots = slots.faces != u32::MAX && slots.face_capacity as usize >= faces;
+        let fallback = if own_slots { crate::gpu::PaletteIndex(u32::MAX) } else { slots.body };
+        let oit = app.viewport.gpu.is_some_and(|g| g.oit);
+        let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
         // A Thickness analysis colours the faces by a value at each position of the mesh it
         // measured: the body is drawn from that mesh's triangles, not from a plan or an instance,
         // which carry no values.
         let thickness = if wire { None } else { thickness_of(app, b) };
-        // The plan is built only for a body with a class.
-        let planned = class.filter(|_| !wire && thickness.is_none()).and_then(|class| Some((drawn_plan(app, b, true)?, class)));
-        let on_gpu = planned.is_some();
-        if let Some((plan, class)) = planned {
-            sc.planned.push(crate::gpu::PlannedBody { plan, face_colors: face_colors.to_vec(), class, closed });
-        }
         // Opaque, faded and see-through bodies alike, in one colour (faces of their own colour
         // are built as before).
         let look = if faded {
@@ -4400,16 +4341,130 @@ fn body_scene(
         } else {
             crate::gpu::InstanceLook::Opaque
         };
+        let copy_key = copy.map(|(definition, look)| (definition, look, faded, fallback, slots.faces));
+        let mut planned = None;
+        let CopyLook { face_colors, face_classes, look_of, looks, instance_material } = match copy_key.and_then(|k| copy_looks.get(&k)) {
+            Some(made) => made.clone(),
+            None => {
+                let mut face_colors = Vec::with_capacity(faces);
+                let mut face_classes = Vec::with_capacity(faces);
+                let mut face_base = Vec::with_capacity(faces);
+                let mut any_brushed = false;
+                let mut any_non_opaque = false;
+                for f in 0..faces {
+                    let l = face_looks.get(&f);
+                    let color = l.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                    let opacity = l.map_or(opacity, |l| l.opacity);
+                    let (rgba, class) = if faded {
+                        (at_display(c4(color.gamma_multiply(0.35)), display), crate::gpu::TriClass::Faded)
+                    } else if opacity * display < 0.999 {
+                        let mut rgba = c4(color);
+                        rgba[3] = glass_alpha(opacity, display);
+                        (rgba, crate::gpu::TriClass::Glass)
+                    } else {
+                        (c4(color), crate::gpu::TriClass::Opaque)
+                    };
+                    any_non_opaque |= class != crate::gpu::TriClass::Opaque;
+                    let slot = slots.face(f);
+                    set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
+                    let pbr = l.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
+                    let material = finish(color, pbr);
+                    any_brushed |= brushed(&material);
+                    face_colors.push(slot);
+                    face_classes.push(class);
+                    face_base.push((slot, rgba, class, material));
+                }
+                let class = plan_class(app, &face_classes);
+                // The plan is built only for a non-repeated body with a class (`drawn_plan` returns
+                // none for repeated copies).
+                planned = if copy.is_some() {
+                    None
+                } else {
+                    class.filter(|_| !wire && thickness.is_none()).and_then(|c| Some((drawn_plan(app, b, true)?, c)))
+                };
+                let on_gpu = planned.is_some();
+                let instancing_possible = !on_gpu && !wire && !no_edges && thickness.is_none();
+                let cand = instancing_possible.then(|| instances.candidates.get(&b.name)).flatten();
+                let can_place_single = cand
+                    .is_some_and(|(_, _, lod, _)| *lod || !matches!(look, crate::gpu::InstanceLook::Glass | crate::gpu::InstanceLook::Faded) || oit);
+                let can_place_looks = own_slots && cand.is_some_and(|(_, _, _, has_faces)| *has_faces) && (oit || !any_non_opaque);
+                // Compute turn axes in the frame the triangles will be drawn in: the definition's
+                // frame when instanced (`vs_tri_inst` transforms them), or the world body otherwise.
+                let group_looks = |turn_body: &solidcraft_engine::kernel::Body| {
+                    // With faces in looks of their own (or brushed faces with differing turn axes):
+                    // each face's look and, per look, the slot it is drawn in and how.
+                    let mut look_of: Vec<u32> = Vec::new();
+                    let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
+                    let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
+                    let mut materials = Vec::with_capacity(face_base.len());
+                    let build_groups = !face_looks.is_empty() || any_brushed;
+                    for (f, (slot, rgba, class, mut material)) in face_base.iter().copied().enumerate() {
+                        if brushed(&material) {
+                            (material.turn, material.sphere) = face_turn_for(turn_body, f);
+                        }
+                        materials.push((slot, material));
+                        if build_groups {
+                            let key = (rgba, class, material);
+                            let at = match look_keys.iter().position(|k| *k == key) {
+                                Some(at) => at,
+                                None => {
+                                    let drawn = match class {
+                                        crate::gpu::TriClass::Faded => crate::gpu::InstanceLook::Faded,
+                                        crate::gpu::TriClass::Glass => crate::gpu::InstanceLook::Glass,
+                                        _ => crate::gpu::InstanceLook::Opaque,
+                                    };
+                                    look_keys.push(key);
+                                    looks.push((slot, drawn));
+                                    looks.len() - 1
+                                }
+                            };
+                            look_of.push(at as u32);
+                        }
+                    }
+                    let split = !face_looks.is_empty() || looks.len() > 1;
+                    let instance_material = match look_keys.as_slice() {
+                        [(_, _, only)] if face_looks.is_empty() => *only,
+                        _ => finish(base, body_pbr),
+                    };
+                    if !split {
+                        look_of.clear();
+                        looks.clear();
+                    }
+                    (materials, look_of, looks, instance_material, split)
+                };
+                let (mut materials, mut look_of, mut looks, mut instance_material, split) =
+                    group_looks(if copy.is_some() || can_place_single || can_place_looks { b.definition_body() } else { &b.body });
+                let will_instance = if split { can_place_looks } else { can_place_single };
+                if any_brushed && !will_instance && !std::ptr::eq(b.definition_body(), &b.body) {
+                    (materials, look_of, looks, instance_material, _) = group_looks(&b.body);
+                }
+                for (slot, material) in materials {
+                    arena.set_material(slot, material);
+                }
+                let made = CopyLook {
+                    face_colors: face_colors.into(),
+                    face_classes: face_classes.into(),
+                    look_of: look_of.into(),
+                    looks: looks.into(),
+                    instance_material,
+                };
+                if let Some(k) = copy_key {
+                    copy_looks.insert(k, made.clone());
+                }
+                made
+            }
+        };
+        arena.set_material(slots.instance, instance_material);
+        let on_gpu = planned.is_some();
+        if let Some((plan, class)) = planned {
+            sc.planned.push(crate::gpu::PlannedBody { plan, face_colors: face_colors.to_vec(), class, closed });
+        }
         let alpha = match look {
             crate::gpu::InstanceLook::Faded => col[3],
             crate::gpu::InstanceLook::Glass => glass_alpha(opacity, display),
             crate::gpu::InstanceLook::Opaque | crate::gpu::InstanceLook::Pbr => 255,
         };
         set_palette_color(&mut arena, &mut sc.palette, slots.instance, [col[0], col[1], col[2], alpha]);
-        let oit = app.viewport.gpu.is_some_and(|g| g.oit);
-        // Faces in looks of their own are drawn a look at a time, each in its first face's slot
-        // (alike faces share a colour): only while every face has a slot of its own.
-        let own_slots = slots.faces != u32::MAX && slots.face_capacity as usize >= faces;
         let thin = !wire && thin_bodies.contains(&b.name);
         let edge_colours = if thin {
             let clear = sc.color([0; 4]);
@@ -4420,10 +4475,9 @@ fn body_scene(
         // A body set to draw no edge lines (`body.edge_lines`), unless an Isolate shows it as them.
         // It is drawn from its own triangles: an instance draws its mesh's shared edges, which
         // every copy of that mesh shares.
-        let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
         let instanced = if on_gpu || wire || no_edges || thickness.is_some() {
             None
-        } else if face_looks.is_empty() {
+        } else if looks.is_empty() {
             instances.place(b, slots.instance, edge_colours, look, oit, slots.motion)
         } else if own_slots {
             instances.place_looks(b, &looks, &look_of, edge_colours, oit, slots.motion)
@@ -4431,8 +4485,8 @@ fn body_scene(
             None
         };
         // An instance's edges are drawn from its mesh's shared edges where the renderer can (a
-        // body with face looks keeps its own: its parts are a look's faces each).
-        let edges_shared = instanced.is_some() && face_looks.is_empty() && instances.edges.is_some();
+        // body drawn look by look keeps its own: its parts are a look's faces each).
+        let edges_shared = instanced.is_some() && looks.is_empty() && instances.edges.is_some();
         let name = b.name.clone();
         let id = crate::display_lod::body_id(b).0;
         // Drawn from its own triangles or plan, its faces painted or not: in its face slots, which
@@ -4559,36 +4613,10 @@ fn brushed(m: &crate::gpu::Material) -> bool {
     m.pbr && m.metallic > 0.5 && m.roughness > 0.18 && m.roughness < 0.75
 }
 
-/// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
-/// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
-/// latitude, one groove direction all over). `None` for other faces.
-fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
-    use solidcraft_engine::geom::Vec3Geom;
-    use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
-    let (at, along) = match face_surface(body, face)? {
-        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
-        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
-        FaceSurface::Torus { center, axis, .. } => (center, axis),
-        FaceSurface::Plane { normal, .. } => {
-            let tol = (body.size() * 1e-6).max(1e-6);
-            let mut centre = None;
-            for edge in face_edge_indices(body, face) {
-                let circle = edge_circle(body, edge)?;
-                if circle.axis.dot(normal).abs() < 1.0 - 1e-6 {
-                    return None;
-                }
-                match centre {
-                    None => centre = Some(circle.center),
-                    Some(c) if circle.center.dist(c) <= tol => {}
-                    Some(_) => return None,
-                }
-            }
-            (centre?, normal)
-        }
-        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
-    };
-    Some([at.to_f32(), along.to_f32()])
+/// The brushed axis and sphere flag for `face` of `body`, delegated to
+/// [`solidcraft_engine::view::face_turn`].
+fn face_turn_for(body: &solidcraft_engine::kernel::Body, face: usize) -> (Option<[[f32; 3]; 2]>, bool) {
+    solidcraft_engine::view::face_turn(body, face).map_or((None, false), |t| (Some([t.at, t.along]), t.sphere))
 }
 
 /// The colour of a measured seam whose highest order met is `order`, from the theme's

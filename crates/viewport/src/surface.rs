@@ -203,6 +203,13 @@ impl OpaqueSurface {
         self.dielectric_ior
     }
 
+    /// Whether the viewport draws brushed grooves on this finish: a metal between polished and
+    /// blasted (matching the viewport shader's `brushing` strength curve).
+    #[must_use]
+    pub fn is_brushed(self) -> bool {
+        self.metallic > 0.5 && self.roughness > 0.18 && self.roughness < 0.75
+    }
+
     pub fn normal_reflectance(self) -> Vec3 {
         let ratio = (self.dielectric_ior - 1.0) / (self.dielectric_ior + 1.0);
         Vec3::new(ratio * ratio, ratio * ratio, ratio * ratio).lerp(self.base_color, self.metallic)

@@ -1126,6 +1126,82 @@ fn a_satin_sphere_is_brushed_about_an_axis() {
     assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
+/// #30542: placed copies of a brushed sphere keep its turn axis and `sphere` flag in the
+/// definition's frame (transformed per instance by the shader), both when placed whole via
+/// `slots.instance` and when a multi-face brushed body is split across looks via `place_looks`.
+#[test]
+fn placed_copies_of_a_satin_sphere_carry_their_definition_turn_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    app.run("component.create", json!({"name": "Orb"})).unwrap();
+    app.run("solid.sphere", json!({"center": [12, 0, 0], "diameter": 20, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let copy = app.run("occurrence.copy", json!({"component": "Orb", "translate": [50, 20, 0]})).unwrap()["occurrence"].clone();
+    app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 1, 0], "angle": "45 deg"})).unwrap();
+
+    let scene = build_scene(&app);
+    assert!(scene.blocks.iter().all(|b| b.bytes.vertices.is_empty()), "placed satin spheres render via instances");
+    assert_eq!(scene.instanced.len(), 1);
+    assert_eq!(scene.instanced[0].count(), 2);
+    let mut instance_slots: Vec<crate::gpu::PaletteIndex> = scene.instanced[0]
+        .instances
+        .as_chunks::<{ crate::gpu::INSTANCE_SIZE }>()
+        .0
+        .iter()
+        .map(|row| crate::gpu::PaletteIndex(u32::from_le_bytes(row[48..52].try_into().unwrap())))
+        .collect();
+    assert_eq!(instance_slots.len(), 2);
+    for slot in instance_slots.drain(..) {
+        let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+        assert!(m.pbr && m.sphere, "instance slot {slot:?} carries satin sphere material: {m:?}");
+        let [centre, along] = m.turn.expect("instance slot carries definition turn axis");
+        assert!((centre[0] - 12.0).abs() < 1e-3 && centre[1].abs() < 1e-3 && centre[2].abs() < 1e-3, "{centre:?}");
+        assert_eq!(along, [0.0, 0.0, 1.0]);
+    }
+
+    // Multi-face brushed body (flat faces + sphere face): split into distinct material looks so
+    // the spherical face keeps its definition-frame turn axis across every placed copy.
+    app.run("component.create", json!({"name": "Mixed"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, -10, -10], "body_name": "Stub", "operation": "new"})).unwrap();
+    app.run("solid.sphere", json!({"center": [25, 0, 0], "radius": 10, "operation": "join", "target": "Stub"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Stub"], "appearance": "Steel - Satin PBR"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let copy2 = app.run("occurrence.copy", json!({"component": "Mixed", "translate": [0, 80, 0]})).unwrap()["occurrence"].clone();
+    app.run("occurrence.move", json!({"occurrence": copy2, "axis": [0, 1, 0], "angle": "60 deg"})).unwrap();
+
+    let scene2 = build_scene(&app);
+    assert!(scene2.blocks.iter().all(|b| b.bytes.vertices.is_empty()), "multi-face brushed copies render via instances");
+    let look_mats: Vec<crate::gpu::Material> = scene2
+        .instanced
+        .iter()
+        .filter(|inst| inst.count() == 2)
+        .filter_map(|inst| {
+            let row = inst.instances.get(48..52)?.try_into().ok()?;
+            let idx = u32::from_le_bytes(row) as usize;
+            scene2.palette.materials().get(idx).copied()
+        })
+        .collect();
+    assert!(
+        look_mats.iter().any(|m| {
+            m.pbr
+                && m.sphere
+                && m.turn.is_some_and(|[c, a]| (c[0] - 25.0).abs() < 1e-3 && c[1].abs() < 1e-3 && c[2].abs() < 1e-3 && a == [0.0, 0.0, 1.0])
+        }),
+        "spherical look of multi-face brushed part kept its definition turn axis: {look_mats:?}"
+    );
+    assert!(look_mats.iter().any(|m| m.pbr && !m.sphere && m.turn.is_none()), "flat look stayed un-turned: {look_mats:?}");
+}
+
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
 /// and sketch Outline on a construction plane 30 off XZ projecting both front faces beside a circle;
 /// then the block's front side drawn again, so its face takes a new name and Outline fails for
