@@ -74,7 +74,15 @@ jobs:
 
           TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
           mkdir -p "${TARGET_DIR}"
+          XDG_DATA_HOME="${RUNNER_TEMP}/xdg-data"
+          XDG_CACHE_HOME="${RUNNER_TEMP}/xdg-cache"
+          IMPORT_CACHE="${RUNNER_TEMP}/solidcraft-imports"
+          rm -rf "${XDG_DATA_HOME}" "${XDG_CACHE_HOME}" "${IMPORT_CACHE}"
+          mkdir -p "${XDG_DATA_HOME}" "${XDG_CACHE_HOME}" "${IMPORT_CACHE}"
           {
+            echo "XDG_DATA_HOME=${XDG_DATA_HOME}"
+            echo "XDG_CACHE_HOME=${XDG_CACHE_HOME}"
+            echo "SOLIDCRAFT_IMPORT_CACHE_DIR=${IMPORT_CACHE}"
             echo "CARGO_TARGET_DIR=${TARGET_DIR}"
             echo "CARGO_TERM_COLOR=always"
             echo "RUST_BACKTRACE=1"

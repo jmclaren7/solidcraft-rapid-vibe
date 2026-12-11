@@ -209,7 +209,14 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let insert = dir.0.join("insert.json");
     std::fs::write(&insert, json!({"commands": [{"command": "file.insert_step", "params": {"path": part.to_string_lossy()}}]}).to_string()).unwrap();
-    let output = cli().current_dir(&dir.0).arg("run").arg(&insert).args(["--profile-out", "trace.json"]).output().unwrap();
+    let output = cli()
+        .current_dir(&dir.0)
+        .env("SOLIDCRAFT_NO_MODEL_CACHE", "1")
+        .arg("run")
+        .arg(&insert)
+        .args(["--profile-out", "trace.json"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.0.join("trace.json")).unwrap()).unwrap();
     let spans: Vec<&serde_json::Value> = trace["traceEvents"].as_array().unwrap().iter().filter(|e| e["ph"] == "X").collect();
