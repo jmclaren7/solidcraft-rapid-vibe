@@ -58,6 +58,7 @@ pub use raster::render_png;
 pub use raster::render_transparent;
 pub use raster::shade;
 pub use raster::unblend;
+pub use scene::FaceTurn;
 pub use scene::MAX_SECTION_PLANES;
 pub use scene::MIN_ALPHA;
 pub use scene::Rgb;

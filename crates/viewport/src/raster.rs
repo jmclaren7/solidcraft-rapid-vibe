@@ -731,6 +731,7 @@ mod tests {
             mesh: Arc::new(panel(-5.0)),
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
+            face_turns: Vec::new(),
             finish: None,
             opacity: front_opacity,
             shown: 1.0,

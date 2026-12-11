@@ -222,6 +222,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             mesh,
             color,
             face_colors,
+            face_turns: Vec::new(),
             finish: None,
             opacity,
             shown,

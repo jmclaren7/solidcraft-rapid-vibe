@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use cad_values::Vec3;
 use solidcraft_viewport::hatch::Hatch;
 use solidcraft_viewport::surface::OpaqueSurface;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
+use solidcraft_viewport::{AnalysisMode, Camera, FaceTurn, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
 
 use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
 use crate::{GpuError, Result, caught, error_scopes};
@@ -24,9 +24,31 @@ use crate::{GpuError, Result, caught, error_scopes};
 /// takes the same entry and another one takes an entry of its own.
 type FinishKey = (u64, u64, u64);
 
+/// A turn axis's key (`FaceTurn`), so faces with the same colour, finish and turn axis share one
+/// palette entry while different axes or spheres get entries of their own.
+type TurnKey = ([u32; 3], [u32; 3], bool);
+
 /// The key a surface's finish is matched by.
 fn finish_key(surface: &OpaqueSurface) -> FinishKey {
     (surface.metallic().to_bits(), surface.roughness().to_bits(), surface.dielectric_ior().to_bits())
+}
+
+/// The key a face's turn axis is matched by, normalizing `-0.0` to `+0.0`.
+fn turn_key(turn: FaceTurn) -> TurnKey {
+    let bits = |v: [f32; 3]| v.map(|x| if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() });
+    (bits(turn.at), bits(turn.along), turn.sphere)
+}
+
+/// A palette `Material` for `surface` with its optional brushed `turn` axis.
+fn material_of(surface: &OpaqueSurface, turn: Option<FaceTurn>) -> Material {
+    let mut m = Material::of(surface);
+    if surface.is_brushed()
+        && let Some(t) = turn
+    {
+        m.turn = Some([t.at, t.along]);
+        m.sphere = t.sphere;
+    }
+    m
 }
 
 /// The colour format pictures are drawn in: sRGB bytes as they are, like the viewport's usual
@@ -685,9 +707,15 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
 }
 
 /// The slots a body is drawn in: its own colour and finish, and each of its faces' own.
-fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
-    std::iter::once((palette_colour(m, m.color), m.finish.as_ref()))
-        .chain(m.face_colors.iter().map(|(_, c, s)| (palette_colour(m, *c), s.as_ref())))
+fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>, Option<FaceTurn>)> {
+    let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+    let turns: HashMap<u32, FaceTurn> = m.face_turns.iter().copied().collect();
+    std::iter::once((palette_colour(m, m.color), m.finish.as_ref(), None))
+        .chain(m.face_colors.iter().map(|(f, c, s)| (palette_colour(m, *c), s.as_ref(), turns.get(f).copied())))
+        .chain(m.face_turns.iter().map(|(f, t)| {
+            let (c, s) = faces.get(f).copied().unwrap_or((m.color, m.finish.as_ref()));
+            (palette_colour(m, c), s, Some(*t))
+        }))
         .collect()
 }
 
@@ -773,17 +801,18 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex>> = Vec::new();
+    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, Option<TurnKey>, u32), PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
     // The finishes the stable entries carry.
-    let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
+    let mut finishes: Vec<(PaletteIndex, &OpaqueSurface, Option<FaceTurn>)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
             let slot = slot_of(m.motion_slot);
             let mut map = HashMap::new();
-            for (rgba, finish) in slots(m) {
-                let key = (rgba, finish.map(finish_key), slot);
+            for (rgba, finish, turn) in slots(m) {
+                let turn = turn.filter(|_| finish.is_some_and(|s| s.is_brushed()));
+                let key = (rgba, finish.map(finish_key), turn.map(turn_key), slot);
                 if map.contains_key(&key) {
                     continue;
                 }
@@ -791,7 +820,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                 stable.push(rgba);
                 hatches.push((i, m.hatch, slot));
                 if let Some(surface) = finish {
-                    finishes.push((i, surface));
+                    finishes.push((i, surface, turn));
                 }
                 map.insert(key, i);
             }
@@ -805,22 +834,25 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             palette.set_motion(i, slot);
         }
     }
-    for (i, surface) in finishes {
-        palette.set_material(i, Material::of(surface));
+    for (i, surface, turn) in finishes {
+        palette.set_material(i, material_of(surface, turn));
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    let mut finished: HashMap<([u8; 4], Option<FinishKey>, Option<TurnKey>, u32), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+        let turns: Option<HashMap<u32, FaceTurn>> = (!m.face_turns.is_empty()).then(|| m.face_turns.iter().copied().collect());
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
-            let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let face = mesh.tri_face.get(ti).copied();
+            let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let turn = face.and_then(|f| turns.as_ref()?.get(&f).copied()).filter(|_| finish.is_some_and(|s| s.is_brushed()));
             let rgba = palette_colour(m, colour);
-            let key = (rgba, finish.map(finish_key), slot);
+            let key = (rgba, finish.map(finish_key), turn.map(turn_key), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
                 None => match finish {
@@ -833,7 +865,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             let i = palette.own_entry(rgba);
                             match i {
                                 Some(i) => {
-                                    palette.set_material(i, Material::of(surface));
+                                    palette.set_material(i, material_of(surface, turn));
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -1046,6 +1078,7 @@ mod tests {
             mesh: sheet(),
             color: Rgb(200, 30, 30),
             face_colors: Vec::new(),
+            face_turns: Vec::new(),
             finish: None,
             opacity,
             shown: 1.0,
@@ -1586,6 +1619,7 @@ mod tests {
             mesh: sheet(),
             color: Rgb(200, 30, 30),
             face_colors: vec![(0, Rgb(0, 255, 0), None)],
+            face_turns: Vec::new(),
             finish: None,
             opacity: 0.5,
             shown: 1.0,
@@ -1660,5 +1694,171 @@ mod tests {
         assert_ne!(a_first, b_frame);
         let a_after_b = seq_a.render(&cam, &[]).unwrap();
         assert_eq!(a_first, a_after_b);
+    }
+
+    #[test]
+    fn scene_geometry_applies_brushed_face_turns_in_plain_and_section_cuts() {
+        let satin = OpaqueSurface::new(Vec3::new(0.6, 0.65, 0.7), 1.0, 0.4, 1.5).unwrap();
+        let mesh = Arc::new(Mesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(3.0, 0.0, 0.0),
+                Vec3::new(2.0, 1.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                Vec3::new(4.0, 1.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 9],
+            triangles: vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+            tri_face: vec![0, 1, 2],
+            ..Default::default()
+        });
+        let sphere_turn = FaceTurn { at: [1.0, 2.0, 3.0], along: [0.0, 0.0, 1.0], sphere: true };
+        let cyl_turn = FaceTurn { at: [1.0, 2.0, 3.0], along: [0.0, 1.0, 0.0], sphere: false };
+        let make_scene_mesh = || SceneMesh {
+            mesh: Arc::clone(&mesh),
+            color: Rgb(158, 164, 172),
+            face_colors: Vec::new(),
+            face_turns: vec![(0, sphere_turn), (1, cyl_turn)],
+            finish: Some(satin),
+            opacity: 1.0,
+            shown: 1.0,
+            closed: true,
+            hatch: Default::default(),
+            values: None,
+            motion_slot: 0,
+        };
+        let tri_mat = |gpu: &GpuScene, tri: usize| {
+            let off = tri * 3 * TRI_SIZE + TRI_COLOR_AT;
+            let idx = u32::from_le_bytes(gpu.tris[off..off + 4].try_into().unwrap());
+            (idx, gpu.palette.materials()[idx as usize])
+        };
+        for cut in [false, true] {
+            let scene = Scene {
+                meshes: vec![make_scene_mesh()],
+                clip: if cut { vec![(Vec3::Z, 10.0)] } else { Vec::new() },
+                part_hatch: cut.then_some([Rgb(200, 200, 200); solidcraft_viewport::hatch::HATCH_COLOURS]),
+                ..Default::default()
+            };
+            let gpu = scene_geometry(&scene);
+            let (i0, m0) = tri_mat(&gpu, 0);
+            let (i1, m1) = tri_mat(&gpu, 1);
+            let (i2, m2) = tri_mat(&gpu, 2);
+            assert_ne!(i0, i1, "cut={cut}: sphere and cylinder turns get distinct palette entries");
+            assert_ne!(i0, i2, "cut={cut}: sphere and unturned face get distinct palette entries");
+            assert!(m0.pbr && m0.sphere && m0.turn == Some([sphere_turn.at, sphere_turn.along]), "cut={cut}: {m0:?}");
+            assert!(m1.pbr && !m1.sphere && m1.turn == Some([cyl_turn.at, cyl_turn.along]), "cut={cut}: {m1:?}");
+            assert!(m2.pbr && !m2.sphere && m2.turn.is_none(), "cut={cut}: {m2:?}");
+        }
+    }
+
+    #[test]
+    fn instanced_satin_sphere_matches_direct_sphere_under_rotation_and_translation() {
+        let capturer = match Capturer::headless_single_sample(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let (stacks, slices, r) = (16usize, 32usize, 1.5f64);
+        let mut positions = vec![Vec3::new(0.0, 0.0, r)];
+        let mut normals = vec![Vec3::Z];
+        for i in 1..stacks {
+            let phi = std::f64::consts::PI * (i as f64) / (stacks as f64);
+            let (sp, cp) = phi.sin_cos();
+            for j in 0..slices {
+                let theta = std::f64::consts::TAU * (j as f64) / (slices as f64);
+                let (st, ct) = theta.sin_cos();
+                let n = Vec3::new(sp * ct, sp * st, cp);
+                positions.push(n * r);
+                normals.push(n);
+            }
+        }
+        let south_idx = positions.len() as u32;
+        positions.push(Vec3::new(0.0, 0.0, -r));
+        normals.push(-Vec3::Z);
+        let ring = |i: usize, j: usize| (1 + (i - 1) * slices + (j % slices)) as u32;
+        let mut triangles = Vec::new();
+        for j in 0..slices {
+            triangles.push([0, ring(1, j), ring(1, j + 1)]);
+            for i in 1..stacks - 1 {
+                let (a, b, c, d) = (ring(i, j), ring(i + 1, j), ring(i + 1, j + 1), ring(i, j + 1));
+                triangles.push([a, b, c]);
+                triangles.push([a, c, d]);
+            }
+            triangles.push([ring(stacks - 1, j), south_idx, ring(stacks - 1, j + 1)]);
+        }
+        let base_mesh = Mesh { tri_face: vec![0; triangles.len()], positions, normals, triangles, ..Default::default() };
+
+        let axis = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let (sin_a, cos_a) = (35.0_f64.to_radians()).sin_cos();
+        let rot = |v: Vec3| v * cos_a + axis.cross(v) * sin_a + axis * axis.dot(v) * (1.0 - cos_a);
+        let tr = Vec3::new(0.8, -0.4, 0.3);
+        let c0 = rot(Vec3::X);
+        let c1 = rot(Vec3::Y);
+        let c2 = rot(Vec3::Z);
+        let rows: [[f32; 4]; 3] = [
+            [c0.x as f32, c1.x as f32, c2.x as f32, tr.x as f32],
+            [c0.y as f32, c1.y as f32, c2.y as f32, tr.y as f32],
+            [c0.z as f32, c1.z as f32, c2.z as f32, tr.z as f32],
+        ];
+        let world_mesh = Arc::new(Mesh {
+            positions: base_mesh.positions.iter().map(|p| rot(*p) + tr).collect(),
+            normals: base_mesh.normals.iter().map(|n| rot(*n)).collect(),
+            triangles: base_mesh.triangles.clone(),
+            tri_face: base_mesh.tri_face.clone(),
+            ..Default::default()
+        });
+        let satin = OpaqueSurface::new(Vec3::new(0.6, 0.65, 0.7), 1.0, 0.4, 1.5).unwrap();
+        let world_turn = FaceTurn { at: tr.to_f32(), along: c2.to_f32(), sphere: true };
+        let direct_mesh = SceneMesh { face_turns: vec![(0, world_turn)], finish: Some(satin), ..SceneMesh::solid(world_mesh, Rgb(158, 164, 172)) };
+        let mut cam = Camera { distance: 5.5, ..Default::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Iso);
+        let size = [96, 96];
+        let direct_scene = Scene { meshes: vec![direct_mesh], radius: 4.0, ..Default::default() };
+        let direct = capturer.rgba(&direct_scene, &cam, size[0], size[1]).unwrap();
+
+        let tris = Arc::new(crate::view::SharedTris::new(&base_mesh));
+        let def_turn = FaceTurn { at: [0.0; 3], along: [0.0, 0.0, 1.0], sphere: true };
+        let make_inst_frame = |key: u64, turn: Option<FaceTurn>, placed_rows: [[f32; 4]; 3], slot: u32, motion: Option<crate::view::MotionRows>| {
+            let mut inst = crate::view::InstancedMesh {
+                key: 1,
+                tris: tris.clone(),
+                instances: Vec::new(),
+                look: crate::view::InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: None,
+            };
+            let mut sc = GpuScene::default();
+            let col = Arc::make_mut(&mut sc.palette).own_entry([158, 164, 172, 255]).unwrap();
+            Arc::make_mut(&mut sc.palette).set_material(col, material_of(&satin, turn));
+            if slot == crate::view::UNMOVED_SLOT {
+                inst.place(placed_rows, col);
+            } else {
+                inst.place_moved(placed_rows, col, crate::view::PaletteIndex(0), crate::view::PaletteIndex(0), slot);
+            }
+            sc.instanced = vec![inst];
+            let mut f = frame(&Scene { radius: 4.0, ..Default::default() }, &cam, size, key, None);
+            f.slot = Arc::new(Mutex::new(Some(sc)));
+            if let Some(m) = motion {
+                f.motions = crate::view::Motions::new([(slot, m)]);
+            }
+            f
+        };
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let f_placed = make_inst_frame(201, Some(def_turn), rows, crate::view::UNMOVED_SLOT, None);
+        let f_moved = make_inst_frame(202, Some(def_turn), id, 7, Some(rows));
+        let f_unturned = make_inst_frame(203, None, rows, crate::view::UNMOVED_SLOT, None);
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let img_placed = capturer.picture(&mut state, &f_placed, BACKGROUND, None, false, size).unwrap().0;
+        let img_moved = capturer.picture(&mut state, &f_moved, BACKGROUND, None, false, size).unwrap().0;
+        let img_unturned = capturer.picture(&mut state, &f_unturned, BACKGROUND, None, false, size).unwrap().0;
+        let diff = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(u, v)| u.abs_diff(*v) > 8)).count();
+        assert!(diff(&direct, &img_placed) <= 8, "placed instanced sphere differs from direct by {} pixels", diff(&direct, &img_placed));
+        assert!(diff(&direct, &img_moved) <= 8, "motion-moved instanced sphere differs from direct by {} pixels", diff(&direct, &img_moved));
+        assert!(diff(&img_placed, &img_unturned) > 20, "brushed turn axis had visible effect on only {} pixels", diff(&img_placed, &img_unturned));
     }
 }

@@ -22,6 +22,16 @@ impl Rgb {
     }
 }
 
+/// The axis a face was turned about, in its mesh's coordinate frame (`Material::turn` /
+/// `Material::sphere`): a point on it, its direction, and whether the face is a sphere whose
+/// brushing grooves run as latitudes about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceTurn {
+    pub at: [f32; 3],
+    pub along: [f32; 3],
+    pub sphere: bool,
+}
+
 pub struct SceneMesh {
     pub mesh: Arc<Mesh>,
     pub color: Rgb,
@@ -29,6 +39,9 @@ pub struct SceneMesh {
     /// with, if its look has one). A face without a look of its own takes the body's colour and
     /// finish.
     pub face_colors: Vec<(u32, Rgb, Option<OpaqueSurface>)>,
+    /// Faces with a brushed turn axis: (B-rep face index, axis in the mesh's frame). A face
+    /// without an entry picks a groove axis per pixel in the shader.
+    pub face_turns: Vec<(u32, FaceTurn)>,
     /// The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
     /// shades the body with it, as the modelling viewport does.
     pub finish: Option<OpaqueSurface>,
@@ -58,6 +71,7 @@ impl SceneMesh {
             mesh,
             color,
             face_colors: Vec::new(),
+            face_turns: Vec::new(),
             finish: None,
             opacity: 1.0,
             shown: 1.0,

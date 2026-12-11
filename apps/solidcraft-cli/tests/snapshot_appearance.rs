@@ -179,6 +179,46 @@ fn a_pbr_finish_changes_the_picture_and_an_appearance_without_one_does_not() {
 }
 
 #[test]
+fn a_satin_sphere_snapshot_applies_brushed_turn_axes() {
+    if !gpu() {
+        return;
+    }
+    let dir = Scratch::new();
+    let cmds = vec![
+        json!({"command": "solid.sphere", "params": {"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"}}),
+        json!({"command": "appearance.assign", "params": {"bodies": ["Ball"], "appearance": "Steel - Satin PBR"}}),
+    ];
+    let path = dir.0.join("sphere.json");
+    std::fs::write(&path, json!({"commands": cmds}).to_string()).unwrap();
+    let cli_png = dir.snapshot(&path, "sphere.png", &[]);
+    let (w, h, cli_rgba) = decode(&cli_png);
+
+    let mut s = solidcraft_engine::Session::default();
+    for cmd in &cmds {
+        s.execute(cmd["command"].as_str().unwrap(), &cmd["params"]).unwrap();
+    }
+    let cam = solidcraft_engine::view::home_camera(&s).unwrap();
+    let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+    let scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
+    assert_eq!(scene.meshes.len(), 1);
+    assert!(scene.meshes[0].face_turns.iter().any(|(_, t)| t.sphere), "snapshot scene carries sphere FaceTurn: {:?}", scene.meshes[0].face_turns);
+
+    let policy = solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}"));
+    let capturer = solidcraft_viewport_gpu::capture::shared(policy).unwrap();
+    let with_turns = capturer.rgba(&scene, &cam, w, h).unwrap();
+    let mut without = scene;
+    for m in &mut without.meshes {
+        m.face_turns.clear();
+    }
+    let no_turns = capturer.rgba(&without, &cam, w, h).unwrap();
+    let diff = |a: &[u8], b: &[u8]| {
+        a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 16)).count()
+    };
+    assert!(diff(&cli_rgba, &with_turns) <= 32, "CLI snapshot diverged from scene with turns: {} pixels", diff(&cli_rgba, &with_turns));
+    assert!(diff(&cli_rgba, &no_turns) >= 40, "CLI snapshot too close to unturned cube-patch sphere: {} pixels differ", diff(&cli_rgba, &no_turns));
+}
+
+#[test]
 fn body_and_tool_options_can_still_be_repeated() {
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
