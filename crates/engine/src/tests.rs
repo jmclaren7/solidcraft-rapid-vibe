@@ -8752,7 +8752,7 @@ fn revolve_flip_direction_reverses_to_object_and_angle_sweeps() {
     {
         let (mut s, towards_y) = revolve_reference_ring();
         let forward = if towards_y { 1.0 } else { -1.0 };
-        let deg = 45.0 * forward;
+        let deg: f64 = 45.0 * forward;
         let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
         run(&mut s, "solid.cylinder", json!({"base": [14.0 * c, 14.0 * sn, -5.0], "radius": 4.0, "height": 15.0, "body_name": "Post"}));
         let post_v = PI * 16.0 * 15.0;
