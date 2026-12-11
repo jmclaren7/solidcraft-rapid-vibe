@@ -798,3 +798,63 @@ fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }
+
+#[test]
+fn revolve_reverse_direction_toggles_to_object_complement_and_hides_when_symmetric() {
+    let expected = |degrees: f64| 0.5 * (225.0 - 100.0) * 5.0 * degrees.to_radians();
+    let volume =
+        |h: &Harness| solidcraft_engine::doc::kernel::measure(&h.app.session.world_state().unwrap().body("Main").unwrap().body).unwrap().volume;
+    let short = 43.3_f64;
+    let rad = (-short).to_radians();
+    let target = [12.5 * rad.det_cos(), 2.5, 12.5 * rad.det_sin()];
+
+    // Profile on XY, axis Y: unflipped sweep goes +Z -> +X -> -Z -> -X (so target at -43.3° is 316.7° round).
+    let mut h = make_params(Harness::new(), json!("Y"), json!({"to": target, "angle": "45 deg"}));
+    assert!((volume(&h) - expected(360.0 - short)).abs() < 0.05, "{}", volume(&h));
+
+    // Ticking Reverse Direction in Edit Feature switches to the 43.3° complement and persists flip=true.
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.frames(4);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let preview = h.app.session.preview_world(&commands).unwrap();
+    let preview_vol = solidcraft_engine::doc::kernel::measure(&preview.after.body("Main").unwrap().body).unwrap().volume;
+    assert!((preview_vol - expected(short)).abs() < 0.05, "{preview_vol}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let FeatureKind::Revolve { flip, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    assert!(*flip);
+    assert!((volume(&h) - expected(short)).abs() < 0.05, "{}", volume(&h));
+
+    // Reopening preserves flip=true on no-op OK, and unticking restores flip=false.
+    open(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("flip"), Some(&json!(true)));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    let FeatureKind::Revolve { flip, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    assert!(*flip);
+
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    let FeatureKind::Revolve { flip, .. } = &h.app.session.doc.find_feature("Turn").unwrap().kind else { panic!("revolve") };
+    assert!(!*flip);
+    assert!((volume(&h) - expected(360.0 - short)).abs() < 0.05, "{}", volume(&h));
+
+    // Switching to Angle -> Symmetric hides Reverse Direction and omits flip; switching back restores it.
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Type:Angle"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Reverse Direction").is_some());
+    h.step(&json!({"click":{"handle":"dialog:Direction:Symmetric"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Reverse Direction").is_none());
+    let sym_cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(sym_cmds[0].1["params"].get("flip").is_none(), "symmetric omits flip: {sym_cmds:?}");
+    h.step(&json!({"click":{"handle":"dialog:Direction:One Side"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Reverse Direction").is_some());
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+}

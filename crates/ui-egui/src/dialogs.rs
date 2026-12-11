@@ -7681,7 +7681,7 @@ fn rememberable(kind: &Kind) -> bool {
 fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
     match dense::command(kind) {
         Some("solid.extrude") => &["convention"],
-        Some("solid.revolve") => &["angle2", "direction"],
+        Some("solid.revolve") => &["angle2", "direction", "flip"],
         Some("solid.shell") => &["direction", "tangent_chain"],
         Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
         Some("solid.mirror") => &["combine"],
@@ -11338,7 +11338,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         // A fillet option that doesn't apply with the others is never sent.
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
+        let revolve_symmetric = matches!(d.kind, Kind::Revolve { .. })
+            && !to_object_on(&d.inputs)
+            && !d.extra.contains_key("angle2")
+            && d.extra.get("direction").and_then(Value::as_str) == Some("symmetric");
         for (k, v) in &d.extra {
+            if revolve_symmetric && k == "flip" {
+                continue;
+            }
             if cmd == "solid.pattern.rectangular" && !pattern_extra_applies(d, k) {
                 continue;
             }
@@ -12926,6 +12933,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             join_profile_curves,
             to,
             to_ref,
+            flip,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -12945,6 +12953,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             if *symmetric {
                 d.extra.insert("direction".into(), json!("symmetric"));
+            }
+            if *flip {
+                d.extra.insert("flip".into(), json!(true));
             }
             if let Some(point) = to {
                 set_to_object(&mut d.inputs, &mut d.active, true);

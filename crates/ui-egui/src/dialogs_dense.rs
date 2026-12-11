@@ -1685,15 +1685,14 @@ impl<H: ToolBody> ToolBody for BeforeSections<'_, H> {
 }
 
 /// The operation of a window whose only option is Keep Removed Material (#29393), whose Options
-/// section ends its form, after the Name and Body Name rows: a Revolve, Loft, Pipe, Thicken or a
-/// solid primitive. Extrude and Coil show it in their own Options, Sweep in the Options above its
-/// Advanced section.
+/// section ends its form, after the Name and Body Name rows: a Loft, Pipe, Thicken or a
+/// solid primitive. Extrude, Revolve and Coil show it in their own Options, Sweep in the Options
+/// above its Advanced section.
 fn trailing_cut_options(kind: &Kind) -> Option<usize> {
     match kind {
-        Kind::Revolve { operation, .. }
-        | Kind::Loft { operation, .. }
-        | Kind::Pipe { operation, .. }
-        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
+        Kind::Loft { operation, .. } | Kind::Pipe { operation, .. } | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => {
+            Some(*operation)
+        }
         Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
         _ => None,
     }
@@ -2070,7 +2069,12 @@ fn additional_rows<H: ToolBody>(app: &mut SolveApp, d: &mut Dialog, host: &mut B
                 }
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            let cuts = OPS.get(*operation) == Some(&"cut");
+            let symmetric = ty == 0 && !d.extra.contains_key("angle2") && d.extra.get("direction").and_then(Value::as_str) == Some("symmetric");
             enter |= crate::dialogs_new_component::name_row(d, host);
+            host.flush_name_rows(active_body_name_slot(d));
+            let choices: &[(&str, &str)] = if symmetric { &[] } else { &[("Reverse Direction", "flip")] };
+            options_section(host, "revolve_options", &mut d.extra, choices, cuts);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough

@@ -3547,13 +3547,15 @@ fn draw_revolve(
             }
             if !to_mode {
                 let symmetric = !d.extra.contains_key("angle2") && d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric");
+                let flip = !symmetric && d.extra.get("flip").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let flip_sign = if flip { -1.0 } else { 1.0 };
                 let other_angle = d
                     .extra
                     .get("angle2")
                     .and_then(|value| value.as_str())
                     .and_then(|value| crate::length_input::eval(&app.session.doc, value, ValueKind::Angle).ok())
                     .unwrap_or(0.0);
-                let range = if extent.sweep < 0.0 { (-std::f64::consts::TAU, 0.0) } else { (0.0, std::f64::consts::TAU) };
+                let range = if extent.sweep * flip_sign < 0.0 { (-std::f64::consts::TAU, 0.0) } else { (0.0, std::f64::consts::TAU) };
                 if let Kind::Revolve { angle, .. } = &mut d.kind {
                     let boundary = extent.display_start + extent.sweep;
                     if let Some(end) = rotation_handle(
@@ -3566,8 +3568,8 @@ fn draw_revolve(
                         direction,
                         radius,
                         boundary,
-                        if symmetric { 1.0 / (1.0 - handed * 0.5) } else { 1.0 },
-                        if symmetric { 0.0 } else { -other_angle * (1.0 - handed) },
+                        flip_sign * if symmetric { 1.0 / (1.0 - handed * 0.5) } else { 1.0 },
+                        if symmetric { 0.0 } else { -other_angle * (1.0 - handed) * flip_sign },
                         (range.0 - other_angle, range.1 - other_angle),
                         "revolve",
                         angle,
@@ -3599,7 +3601,7 @@ fn draw_revolve(
                 if let Some(other) = d.extra.get_mut("angle2") {
                     let mut value = other.as_str().map(str::to_owned).unwrap_or_else(|| other.to_string());
                     let before = value.clone();
-                    let first_angle = extent.sweep - other_angle;
+                    let first_angle = extent.sweep * flip_sign - other_angle;
                     if let Some(end) = rotation_handle(
                         ui,
                         painter,
@@ -3610,7 +3612,7 @@ fn draw_revolve(
                         direction,
                         radius,
                         extent.display_start,
-                        -handed,
+                        -handed * flip_sign,
                         0.0,
                         (range.0 - first_angle, range.1 - first_angle),
                         "revolve2",
@@ -4005,40 +4007,51 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
         .collect();
     let regions = solidcraft_engine::sketch::merge_regions(&regions);
     let plane = profile_plane(app, *sketch)?;
+    let flip = d.extra.get("flip").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let convention = revolve_convention(d);
     let to_mode = d.inputs.iter().any(|input| input.label == "To Object");
-    let to = if to_mode {
-        // A construction point is where it is; a plane gives no one point to show the sweep to.
-        match crate::dialogs::object_place(&app.session, &d.inputs, "To Object")? {
-            crate::dialogs::ObjectPlace::Point(point) => Some(point),
-            crate::dialogs::ObjectPlace::Plane(_) => return None,
-        }
-    } else {
-        None
-    };
+    if to_mode {
+        return match crate::dialogs::object_place(&app.session, &d.inputs, "To Object")? {
+            crate::dialogs::ObjectPlace::Point(point) => solidcraft_engine::doc::revolve_extent_for_handle_flipped(
+                &state,
+                &plane,
+                &regions,
+                axis,
+                (0.0, None),
+                false,
+                Some(point),
+                convention,
+                flip,
+            )
+            .ok(),
+            crate::dialogs::ObjectPlace::Plane(target) => {
+                solidcraft_engine::doc::revolve_extent_to_plane(&state, &plane, &regions, axis, &target, convention, flip)
+                    .map(|(extent, _)| extent)
+                    .ok()
+            }
+        };
+    }
     let Kind::Revolve { angle, .. } = &d.kind else { return None };
-    let angles = if to_mode {
-        (0.0, None)
-    } else {
-        let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok()?;
-        let other = d
-            .extra
-            .get("angle2")
-            .map(|value| crate::length_input::eval(&app.session.doc, value.as_str().unwrap_or_default(), ValueKind::Angle))
-            .transpose()
-            .ok()?;
-        (angle, other)
-    };
+    let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok()?;
+    let other = d
+        .extra
+        .get("angle2")
+        .map(|value| crate::length_input::eval(&app.session.doc, value.as_str().unwrap_or_default(), ValueKind::Angle))
+        .transpose()
+        .ok()?;
+    let symmetric = other.is_none() && d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric");
     // The solid refuses 0° and a sweep past a full turn, and the dialog says so. The handle
     // still uses that boundary, so the grab point stays and the angle can be dragged back.
-    solidcraft_engine::doc::revolve_extent_for_handle(
+    solidcraft_engine::doc::revolve_extent_for_handle_flipped(
         &state,
         &plane,
         &regions,
         axis,
-        angles,
-        d.extra.get("direction").and_then(serde_json::Value::as_str) == Some("symmetric"),
-        to,
-        revolve_convention(d),
+        (angle, other),
+        symmetric,
+        None,
+        convention,
+        flip && !symmetric,
     )
     .ok()
 }

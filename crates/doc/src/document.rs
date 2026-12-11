@@ -1405,6 +1405,10 @@ pub enum FeatureKind {
         /// found again on each evaluation so the revolve follows it; `to` then holds a point on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
+        /// Reverse the sweep direction (turns the other way round the axis: the complement for
+        /// To Object, or the opposite side for Angle / Two Sides).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip: bool,
     },
     Fillet {
         /// Faces whose current boundary edges are rounded on every replay. Empty in older designs.

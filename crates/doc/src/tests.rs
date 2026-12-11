@@ -2631,6 +2631,7 @@ fn errors_are_reported_not_fatal() {
             join_profile_curves: false,
             to: None,
             to_ref: None,
+            flip: false,
         },
         None,
     )
@@ -4905,6 +4906,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     join_profile_curves,
                     to: None,
                     to_ref: None,
+                    flip: false,
                 },
                 None,
             )

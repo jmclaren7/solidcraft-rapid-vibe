@@ -18567,7 +18567,22 @@ pub fn revolve_extent_with_convention(
     to: Option<Vec3>,
     convention: crate::RevolveConvention,
 ) -> Result<RevolveExtent> {
-    let extent = revolve_extent_for_handle(st, plane, regions, (origin, axis), (angle, angle2), symmetric, to, convention)?;
+    revolve_extent_with_convention_flipped(st, plane, regions, (origin, axis), (angle, angle2), symmetric, to, convention, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_extent_with_convention_flipped(
+    st: &ModelState,
+    plane: &Plane,
+    regions: &[Region2],
+    (origin, axis): (Vec3, Vec3),
+    (angle, angle2): (f64, Option<f64>),
+    symmetric: bool,
+    to: Option<Vec3>,
+    convention: crate::RevolveConvention,
+    flip: bool,
+) -> Result<RevolveExtent> {
+    let extent = revolve_extent_for_handle_flipped(st, plane, regions, (origin, axis), (angle, angle2), symmetric, to, convention, flip)?;
     // A solid needs an open sweep inside one full turn. Zero and a turn past 360° keep a
     // handle frame (`revolve_extent_for_handle`) and still fail here, with the same message.
     if !(extent.sweep.abs() > 1e-9 && extent.sweep.abs() <= std::f64::consts::TAU + 1e-9) {
@@ -18609,16 +18624,17 @@ fn revolve_profile(
 }
 
 /// A revolve's extent To a plane through its axis (#8527), and the point it turns to there: the
-/// half of the plane it meets first turning its own way, the smaller turn to a point on each half
-/// ([`kernel::half_planes_about`]). The half that holds the profile is met only after a full turn,
-/// so the other half stops it.
-fn revolve_extent_to_plane(
+/// half of the plane it meets first turning its own way (or the opposite way when `flip` is set),
+/// the smaller turn to a point on each half ([`kernel::half_planes_about`]). The half that holds
+/// the profile is met only after a full turn, so the other half stops it.
+pub fn revolve_extent_to_plane(
     st: &ModelState,
     plane: &Plane,
     regions: &[Region2],
     (origin, axis): (Vec3, Vec3),
     target: &Plane,
     convention: crate::RevolveConvention,
+    flip: bool,
 ) -> Result<(RevolveExtent, Vec3)> {
     let no_end = || DocError::Invalid("the plane does not hold the axis, so it gives no end; pick a plane through the axis".into());
     // A unit axis: the legacy convention measures the turn with the axis's vector, and a line of
@@ -18626,10 +18642,11 @@ fn revolve_extent_to_plane(
     let axis = kernel::affine::directed_unit(axis.into()).map(Vec3::from).ok_or_else(no_end)?;
     let halves = kernel::half_planes_about(origin, axis, target).map_err(|_| no_end())?;
     let [a, b] = halves.map(|half| {
-        revolve_extent_with_convention(st, plane, regions, (origin, axis), (0.0, None), false, Some(half), convention).map(|extent| (extent, half))
+        revolve_extent_with_convention_flipped(st, plane, regions, (origin, axis), (0.0, None), false, Some(half), convention, flip)
+            .map(|extent| (extent, half))
     });
     let (a, b) = (a?, b?);
-    Ok(if b.0.sweep < a.0.sweep { b } else { a })
+    Ok(if b.0.sweep.abs() < a.0.sweep.abs() { b } else { a })
 }
 
 /// The point a revolve To a plane through its axis turns to (#8527), in its component's frame:
@@ -18641,13 +18658,13 @@ fn revolve_extent_to_plane(
 ///
 /// Those of finding the plane, the profile and the axis, and a plane that does not hold the axis.
 pub fn revolve_to_plane_point(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
-    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), .. } = &f.kind else { return Ok(None) };
+    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), flip, .. } = &f.kind else { return Ok(None) };
     let tst = state_in_frame(doc, st, f.component)?;
     let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
     let crate::construct::ObjectAt::Plane(target) = crate::construct::object_at(&ctx, r)? else { return Ok(None) };
     let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
     let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
-    Ok(Some(revolve_extent_to_plane(&tst, &ss.plane, &regions, turn_axis, &target, *convention)?.1))
+    Ok(Some(revolve_extent_to_plane(&tst, &ss.plane, &regions, turn_axis, &target, *convention, *flip)?.1))
 }
 
 /// Where the angle handle sits. A sweep of zero, or past a full turn, builds no solid and
@@ -18663,6 +18680,21 @@ pub fn revolve_extent_for_handle(
     symmetric: bool,
     to: Option<Vec3>,
     convention: crate::RevolveConvention,
+) -> Result<RevolveExtent> {
+    revolve_extent_for_handle_flipped(st, plane, regions, (origin, axis), (angle, angle2), symmetric, to, convention, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_extent_for_handle_flipped(
+    st: &ModelState,
+    plane: &Plane,
+    regions: &[Region2],
+    (origin, axis): (Vec3, Vec3),
+    (angle, angle2): (f64, Option<f64>),
+    symmetric: bool,
+    to: Option<Vec3>,
+    convention: crate::RevolveConvention,
+    flip: bool,
 ) -> Result<RevolveExtent> {
     let (start, sweep) = match (to, angle2, symmetric) {
         (Some(point), _, _) => {
@@ -18695,12 +18727,25 @@ pub fn revolve_extent_for_handle(
             } else {
                 -axis
             };
-            let sweep = angle_axis.dot(u.cross(v)).det_atan2(u.dot(v));
-            (0.0, if sweep <= 1e-9 { sweep + std::f64::consts::TAU } else { sweep })
+            let raw = angle_axis.dot(u.cross(v)).det_atan2(u.dot(v));
+            let sweep = if flip {
+                if raw >= -1e-9 { raw - std::f64::consts::TAU } else { raw }
+            } else if raw <= 1e-9 {
+                raw + std::f64::consts::TAU
+            } else {
+                raw
+            };
+            (0.0, sweep)
         }
-        (None, Some(other), _) => (-other, angle + other),
+        (None, Some(other), _) => {
+            if flip {
+                (other, -(angle + other))
+            } else {
+                (-other, angle + other)
+            }
+        }
         (None, None, true) => (-angle / 2.0, angle),
-        (None, None, false) => (0.0, angle),
+        (None, None, false) => (0.0, if flip { -angle } else { angle }),
     };
     if !(sweep.is_finite() && start.is_finite()) {
         return Err(DocError::Invalid("the revolve angle must be more than 0 and at most 360°".into()));
@@ -20288,7 +20333,7 @@ fn feature_tools_with_constructor(
             join_profile_curves,
             to,
             to_ref,
-            ..
+            flip,
         } => {
             let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
             // To Object, on a point or a reference, is in this feature's component frame: the
@@ -20310,14 +20355,14 @@ fn feature_tools_with_constructor(
             let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
             let extent_of = |regions: &[Region2]| match &to_at {
                 Some(crate::construct::ObjectAt::Plane(target)) => {
-                    revolve_extent_to_plane(&tst, &ss.plane, regions, turn_axis, target, *convention).map(|(extent, _)| extent)
+                    revolve_extent_to_plane(&tst, &ss.plane, regions, turn_axis, target, *convention, *flip).map(|(extent, _)| extent)
                 }
                 at => {
                     let point = match at {
                         Some(crate::construct::ObjectAt::Point(p)) => Some(*p),
                         _ => None,
                     };
-                    revolve_extent_with_convention(&tst, &ss.plane, regions, turn_axis, angles, *symmetric, point, *convention)
+                    revolve_extent_with_convention_flipped(&tst, &ss.plane, regions, turn_axis, angles, *symmetric, point, *convention, *flip)
                 }
             };
             let extent = extent_of(&regions)?;
@@ -20374,13 +20419,15 @@ fn feature_tools_with_constructor(
                     v - axis_w * v.dot(axis_w)
                 };
                 let u0 = flat(c);
+                let turn_axis = if *flip { -angle_axis } else { angle_axis };
                 let angle_of = |q: Vec3| {
                     let v = flat(q);
-                    let a = angle_axis.dot(u0.cross(v)).det_atan2(u0.dot(v));
+                    let a = turn_axis.dot(u0.cross(v)).det_atan2(u0.dot(v));
                     if a < 0.0 { a + std::f64::consts::TAU } else { a }
                 };
                 let far = tb.mesh().positions.iter().map(|q| angle_of(*q)).fold(0.0, f64::max);
-                let sweep = (far + 0.05).min(std::f64::consts::TAU - 1e-3);
+                let sweep_mag = (far + 0.05).min(std::f64::consts::TAU - 1e-3);
+                let sweep = if *flip { -sweep_mag } else { sweep_mag };
                 let bodies = revolve(&ss.plane, regions, o, d, sweep)?;
                 let tools = regions.iter().zip(bodies).map(|(r, body)| tool(r, body, None)).collect();
                 let n = ss.plane.normal();
