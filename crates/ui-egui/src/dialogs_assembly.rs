@@ -4436,6 +4436,7 @@ pub(crate) fn joint_menu_items(app: &SolveApp, (id, kind, suppressed): (u64, Joi
     }
     items.extend([
         Item::action("joint_menu.suppress", solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), "suppress"),
+        Item::action("ui.findBrowser", solidcraft_ui_text::tr_label("Find in Browser"), "list").with(json!({ "joint": id })),
         Item::sep(),
         Item::action("joint_menu.delete", solidcraft_ui_text::tr_label("Delete"), "delete"),
     ]);
@@ -4672,6 +4673,8 @@ pub(crate) fn joint_chips(app: &mut SolveApp, ui: &mut egui::Ui, p: &egui::Paint
                 if picked.id == JOINT_MENU_RENAME {
                     // A chip has no name to edit in place: the Rename box F2 opens.
                     crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Joint(id), br.left_bottom());
+                } else if picked.id == "ui.findBrowser" {
+                    crate::context_menu::run_item(app, &picked, br.center());
                 } else {
                     run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
                 }
@@ -4800,6 +4803,8 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
                 if picked.id == JOINT_MENU_RENAME {
                     // The menu's Rename edits the name in the row, as a slow second click does.
                     crate::row_rename::start(app, crate::context_menu::RenameWhat::Joint(id), row, rect.left_bottom());
+                } else if picked.id == "ui.findBrowser" {
+                    crate::context_menu::run_item(app, &picked, rect.center());
                 } else {
                     run_joint_menu_item(app, &picked, (id, suppressed), &mut open, &mut run);
                 }
@@ -4896,6 +4901,12 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         // A marked row's tooltip is its status (name, kind and why), drawn by the row.
         if let Some(resp) = r.resp.as_ref().filter(|_| status_tip.is_none()) {
             resp.clone().backing_on_hover_text(tip);
+        }
+        if crate::browser::joint_reveal(app) == Some(id)
+            && let Some(rect) = r.rect
+            && crate::semantic_content::scroll_acknowledged(rows.ui(), rect)
+        {
+            app.tree.reveal_joint = None;
         }
         if r.hovered {
             hovered = Some(id);

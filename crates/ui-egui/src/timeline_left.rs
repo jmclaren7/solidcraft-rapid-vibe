@@ -1296,7 +1296,7 @@ fn feature_row_body(
         let mut menu = crate::timeline::feature_items(app, id);
         // Folder selection actions belong to this History layout; the remaining feature actions
         // reuse the same definitions as the bottom History and Browser.
-        menu.retain(|item| !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"));
+        menu.retain(|item| !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.editDimensions"));
         for item in &mut menu {
             if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
                 item.label = if *suppressed { "Unsuppress Feature" } else { "Suppress Feature" }.into();
@@ -3089,5 +3089,112 @@ mod tests {
         for untranslated in ["Sketch1", "Extrude1", "Chamfer1"] {
             assert!(!painted.contains(&untranslated), "raw {untranslated:?} should not be painted in French browser history: {painted:?}");
         }
+    }
+
+    #[test]
+    fn vertical_history_menu_find_in_browser_reveals_bodies_sketches_features_and_construction() {
+        use solidcraft_engine::Sel;
+        for dock in ["left", "under_browser"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("view.history_layout", json!({"dock": dock})).unwrap();
+            let part = h.app.run("component.create", json!({"name": "Part"})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Profile"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"distance": 10, "operation": "new", "name": "Block", "body_name": "BlockBody"})).unwrap();
+            let fillet =
+                h.app.run("solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 2, "name": "Corner"})).unwrap()["feature"].as_u64().unwrap();
+            let datum =
+                h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Datum"})).unwrap()["feature"].as_u64().unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            h.settle();
+            h.frames(4);
+
+            let occ_key = format!("o:{part}");
+            let reset_browser = |h: &mut Harness| {
+                crate::browser::close_shared_panel(&mut h.app, "browser");
+                h.app.ui.show_browser = false;
+                h.app.tree.collapsed.insert(occ_key.clone());
+                h.app.tree.expanded.remove(&occ_key);
+                h.app.tree.collapsed.insert(format!("{occ_key}/bodies"));
+                h.app.tree.expanded.remove(&format!("{occ_key}/bodies"));
+                h.app.tree.collapsed.insert(format!("{occ_key}/sketches"));
+                h.app.tree.expanded.remove(&format!("{occ_key}/sketches"));
+                h.app.tree.collapsed.insert(format!("{occ_key}/features"));
+                h.app.tree.expanded.remove(&format!("{occ_key}/features"));
+                h.app.tree.collapsed.insert(format!("{occ_key}/construction"));
+                h.app.tree.expanded.remove(&format!("{occ_key}/construction"));
+                h.frames(2);
+                assert!(!crate::browser::panel_open(&h.app), "dock={dock}: Browser starts closed");
+            };
+
+            // 1. Body-making feature (with default browser_rows_start_closed = false).
+            reset_browser(&mut h);
+            h.step(&json!({"click": {"handle": "timeline:Block"}, "button": "right"})).unwrap();
+            assert!(h.widget("Find in Browser").is_some(), "dock={dock}: feature menu offers Find in Browser");
+            h.step(&json!({"widget": "Find in Browser"})).unwrap();
+            h.frames(4);
+            assert!(crate::browser::panel_open(&h.app), "dock={dock}: Find in Browser opens Browser for body");
+            assert_eq!(h.app.session.selection, [Sel::Body { name: "BlockBody".into() }], "dock={dock}");
+            assert!(h.app.tree.reveal.is_none(), "dock={dock}: body row was scrolled to");
+            assert!(crate::browser::drawn_rows().iter().any(|r| r.0 == "BlockBody"), "dock={dock}");
+
+            // 2. Sketch feature.
+            reset_browser(&mut h);
+            h.step(&json!({"click": {"handle": "timeline:Profile"}, "button": "right"})).unwrap();
+            assert!(h.widget("Find in Browser").is_some(), "dock={dock}: sketch menu offers Find in Browser");
+            h.step(&json!({"widget": "Find in Browser"})).unwrap();
+            h.frames(4);
+            assert!(crate::browser::panel_open(&h.app), "dock={dock}: Find in Browser opens Browser for sketch");
+            assert_eq!(h.app.session.selection, [Sel::Feature { id: sketch }], "dock={dock}");
+            assert!(crate::browser::drawn_rows().iter().any(|r| r.0 == "Profile"), "dock={dock}");
+
+            // 3. Modifying feature (Fillet) in Features folder.
+            reset_browser(&mut h);
+            h.step(&json!({"click": {"handle": "timeline:Corner"}, "button": "right"})).unwrap();
+            assert!(h.widget("Find in Browser").is_some(), "dock={dock}: fillet menu offers Find in Browser");
+            h.step(&json!({"widget": "Find in Browser"})).unwrap();
+            h.frames(4);
+            assert!(crate::browser::panel_open(&h.app), "dock={dock}: Find in Browser opens Browser for modifying feature");
+            assert_eq!(h.app.session.selection, [Sel::Feature { id: fillet }], "dock={dock}");
+            assert!(h.app.tree.reveal_feature.is_none(), "dock={dock}: feature row was scrolled to");
+            assert!(handle_at(&format!("row:browser-feature:{occ_key}:{fillet}")).is_some(), "dock={dock}");
+
+            // 4. Construction plane.
+            reset_browser(&mut h);
+            h.step(&json!({"click": {"handle": "timeline:Datum"}, "button": "right"})).unwrap();
+            assert!(h.widget("Find in Browser").is_some(), "dock={dock}: construction menu offers Find in Browser");
+            h.step(&json!({"widget": "Find in Browser"})).unwrap();
+            h.frames(4);
+            assert!(crate::browser::panel_open(&h.app), "dock={dock}: Find in Browser opens Browser for datum");
+            assert_eq!(h.app.session.selection, [Sel::Plane { name: "Datum".into(), feature: Some(datum) }], "dock={dock}");
+            assert!(crate::browser::drawn_rows().iter().any(|r| r.0 == "Datum"), "dock={dock}");
+        }
+    }
+
+    #[test]
+    fn find_in_browser_scrolls_to_an_offscreen_sketch_in_a_long_list() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        let mut last_id = 0;
+        for i in 1..=70 {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": format!("Sk{i}")})).unwrap();
+            last_id = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.app.run("browser.collapse_all", json!({})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::drawn_rows().iter().any(|r| r.0 == "Sk70"), "Sk70 starts hidden");
+
+        crate::timeline::find_in_browser(&mut h.app, &[last_id]);
+        let arrived = (0..240).any(|_| {
+            h.frames(1);
+            crate::browser::drawn_rows().iter().any(|r| r.0 == "Sk70")
+        });
+        assert!(arrived, "Find in Browser scrolled the offscreen sketch into view");
     }
 }

@@ -1670,3 +1670,29 @@ fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
     h.frames(3);
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
 }
+
+#[test]
+fn vertical_history_joint_menu_find_in_browser_opens_joints_folder_and_picks_joint() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+    h.app.tree.collapsed.insert("c0/joints".into());
+    h.app.tree.expanded.remove("c0/joints");
+    crate::browser::close_shared_panel(&mut h.app, "browser");
+    h.app.ui.show_browser = false;
+    h.frames(4);
+    assert!(!crate::browser::panel_open(&h.app));
+    assert!(!crate::browser::drawn_rows().iter().any(|r| r.0 == "Hinge"));
+
+    h.step(&json!({"click": {"handle": "timeline-joint:Hinge"}, "button": "right"})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Find in Browser").is_some(), "vertical history joint menu offers Find in Browser");
+    h.step(&json!({"widget": "Find in Browser"})).unwrap();
+    h.frames(4);
+
+    assert!(crate::browser::panel_open(&h.app), "Find in Browser opens Browser");
+    assert!(crate::browser::is_open(&h.app, "c0/joints", true), "Find in Browser opens the Joints folder");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "Find in Browser selects the joint");
+    assert!(h.app.tree.reveal_joint.is_none(), "the joint row was drawn and scrolled to");
+    assert!(crate::browser::drawn_rows().iter().any(|r| r.0 == "Hinge"));
+}
