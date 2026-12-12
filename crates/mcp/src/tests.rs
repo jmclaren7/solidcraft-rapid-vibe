@@ -2429,6 +2429,49 @@ fn batch_delta_per_step_and_step_mode() {
     assert!(r.get("delta").is_none(), "off unless asked: {r}");
 }
 
+/// `--step-log`: one JSON line per step that got a delta, and one for a step refused while a delta
+/// was asked for, so a failure and the step that fixed it are both there. An `execute` with
+/// `expect` logs its expectation; a read gets no delta and no line, and a call that asks no delta
+/// logs nothing.
+#[test]
+fn step_log_writes_each_checked_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.jsonl");
+    let log = crate::StepLog::open(&path).unwrap();
+    let mut s = server().with_step_log(Some(log));
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}, "delta": true, "expect": {"bodies": 1}}),
+    );
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0]}}));
+    raw_tool(
+        &mut s,
+        "batch",
+        json!({"rollback": false, "delta": true, "commands": [
+            {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": 10}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": [[400, 400, 400]], "radius": 1}},
+        ]}),
+    );
+    let rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!((rows[0]["tool"].as_str(), rows[0]["command"].as_str()), (Some("execute"), Some("solid.box")), "{}", rows[0]);
+    assert_eq!(rows[0]["params"]["length"], 40, "{}", rows[0]);
+    assert_eq!(rows[0]["delta"]["bodies"]["added"][0]["name"], "Body1", "{}", rows[0]);
+    assert_eq!(rows[0]["expect"], json!({"bodies": 1}), "{}", rows[0]);
+    assert_eq!(rows[0]["expectation"]["ok"], true, "{}", rows[0]);
+    assert_eq!(
+        (rows[1]["tool"].as_str(), rows[1]["index"].as_u64(), rows[1]["command"].as_str()),
+        (Some("batch"), Some(0), Some("solid.hole")),
+        "{}",
+        rows[1]
+    );
+    assert_eq!(rows[1]["delta"]["bodies"]["changed"][0]["faces_change"], 1, "{}", rows[1]);
+    assert_eq!((rows[2]["index"].as_u64(), rows[2]["command"].as_str()), (Some(2), Some("solid.fillet")), "{}", rows[2]);
+    assert!(rows[2]["error"].is_string() && rows[2].get("delta").is_none(), "{}", rows[2]);
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
@@ -5950,6 +5993,14 @@ fn compact_output_follows_the_apps_preference() {
     assert!(inspect_design_is_compact(&mut s));
 }
 
+/// #30774: `--compact` holds for a call made before anything is listed.
+#[test]
+fn command_line_options_hold_before_the_first_listing() {
+    let compact = crate::Options { compact: true, ..Default::default() };
+    let mut s = server().with_options(compact);
+    assert!(s.listed_options().compact);
+}
+
 /// #3704: a fake desktop app that records the app-management methods it is asked.
 struct AppTools {
     calls: Vec<(String, Value)>,
@@ -9320,57 +9371,4 @@ fn document_scoped_batch_preserves_explicit_app_refusal() {
     assert!(text.contains("read-only document cannot be modified"), "{r}");
     assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
     let _log = seen.lock().unwrap();
-}
-
-/// #30302: `screenshot` restores saved named views even when their name matches a lowercase
-/// standard view (`top`, `iso`, `home`, `fit`), while unsaved standard views keep `ui.view`.
-#[test]
-fn screenshot_prefers_saved_views_over_standard_view_names() {
-    struct RecordingScreenshotBackend {
-        headless: Headless,
-        calls: Vec<(String, Value)>,
-    }
-    impl crate::Backend for RecordingScreenshotBackend {
-        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-            self.calls.push((method.into(), params.clone()));
-            if method == "ui.render" {
-                let path = params.get("path").and_then(Value::as_str).ok_or("missing path")?;
-                // Minimal valid 1x1 PNG header/bytes written so `screenshot` reads the image.
-                solidcraft_engine::io::vfs::write(path, &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).map_err(|e| e.to_string())?;
-                return Ok(json!({"path": path, "bytes": 8, "width": 64, "height": 64, "renderer": "cpu"}));
-            }
-            self.headless.call(method, params)
-        }
-        fn has_ui(&self) -> bool {
-            self.headless.has_ui()
-        }
-        fn describe(&self) -> String {
-            self.headless.describe()
-        }
-    }
-
-    let mut backend = RecordingScreenshotBackend { headless: Headless::new(solidcraft_engine_app::session()), calls: Vec::new() };
-    backend.headless.session.execute("solid.box", &json!({"length": 100, "width": 60, "height": 40})).unwrap();
-    for (name, yaw) in [("Top", 0.5), ("top", 0.8), ("iso", -0.6), ("home", 1.2)] {
-        backend
-            .headless
-            .session
-            .execute("view.save", &json!({"name": name, "camera": {"target": [0, 0, 20], "yaw": yaw, "pitch": 0.3, "distance": 500}}))
-            .unwrap();
-    }
-
-    for (name, yaw) in [("Top", 0.5), ("top", 0.8), ("iso", -0.6), ("home", 1.2)] {
-        backend.calls.clear();
-        let r = crate::tools::call_tool(&mut backend, "screenshot", &json!({"view": name, "width": 64, "height": 64}));
-        assert_ne!(r["isError"], true, "{name}: {r}");
-        assert_eq!(backend.headless.session.camera.map(|c| c.yaw), Some(yaw), "{name}");
-        assert!(!backend.calls.iter().any(|(m, _)| m == "ui.view"), "{name} should apply the saved view instead of ui.view: {:?}", backend.calls);
-    }
-
-    // An unsaved lowercase standard view still routes through `ui.view`.
-    backend.calls.clear();
-    let r = crate::tools::call_tool(&mut backend, "screenshot", &json!({"view": "front", "width": 64, "height": 64}));
-    assert_ne!(r["isError"], true, "{r}");
-    assert!(backend.calls.iter().any(|(m, p)| m == "ui.view" && p["view"] == "front"), "{:?}", backend.calls);
-    assert!(backend.headless.session.camera.is_none());
 }

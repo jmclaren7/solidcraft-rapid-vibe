@@ -337,26 +337,35 @@ fn action_button_space(primary: bool, tokens: &Tokens) -> (f32, f32) {
     if primary { (tokens.space_16, tokens.space_24 * 3.0) } else { (tokens.space_12, 0.0) }
 }
 
+/// The footer width a tool card's one row of translated actions needs: the buttons, the side
+/// insets and the busy spinner's slot beside them (#29323). OK is measured in its bold face, so
+/// the width does not change when the inputs become valid.
+pub(super) fn footer_row_width(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>) -> f32 {
+    let t = Tokens::get();
+    let buttons = footer_labels(ok, cancel, apply)
+        .map(|(label, action)| {
+            let primary = action == Action::Ok;
+            let (padding, min_width) = action_button_space(primary, &t);
+            let font = if primary { crate::type_face::bold(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+            let size = ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), font, t.form_ink).size();
+            (size.x.ceil() + padding * 2.0).max(min_width)
+        })
+        .sum::<f32>();
+    let gaps = (footer_labels(ok, cancel, apply).count().saturating_sub(1) as f32) * t.space_6;
+    buttons + gaps + t.space_12 * 2.0 + t.space_16 + t.space_8
+}
+
 /// The height of a stacked footer when the translated labels do not fit in one row.
 /// Measure before laying out the scrollable body so the footer always has its own space.
 pub(super) fn stacked_footer_height(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>, valid: bool) -> Option<f32> {
-    stacked_footer_height_for(ui, ok, cancel, apply, valid, false)
-}
-
-/// [`stacked_footer_height`] for a footer that may place `apply` in its left slot (`secondary_left`).
-pub(super) fn stacked_footer_height_for(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>, valid: bool, secondary_left: bool) -> Option<f32> {
     let t = Tokens::get();
     let width = (dimension(ui.available_width()) - t.space_12 * 2.0).max(0.0);
-    let right_apply = (!secondary_left).then_some(apply).flatten();
-    let count = footer_labels(ok, cancel, right_apply).count();
-    if count == 0 {
-        return None;
-    }
+    let labels = footer_labels(ok, cancel, apply);
     let font = |action| {
         if action == Action::Ok && valid { crate::type_face::bold(t.font_label) } else { egui::FontId::proportional(t.font_label) }
     };
-    let gaps = (count.saturating_sub(1) as f32) * t.space_6;
-    let normal_width = footer_labels(ok, cancel, right_apply)
+    let gaps = (footer_labels(ok, cancel, apply).count().saturating_sub(1) as f32) * t.space_6;
+    let normal_width = labels
         .map(|(label, action)| {
             let (padding, min_width) = action_button_space(action == Action::Ok, &t);
             let size = ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), font(action), t.form_ink).size();
@@ -364,24 +373,13 @@ pub(super) fn stacked_footer_height_for(ui: &Ui, ok: &str, cancel: &str, apply: 
         })
         .sum::<f32>()
         + gaps;
-    let left_reserve = if secondary_left {
-        apply.filter(|label| !label.is_empty()).map_or(0.0, |label| {
-            let size = ui
-                .painter()
-                .layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), egui::FontId::proportional(t.font_label), t.form_ink)
-                .size();
-            size.x.ceil() + t.space_12 * 2.0 + t.space_8
-        })
-    } else {
-        0.0
-    };
-    if normal_width + left_reserve <= width || (normal_width <= width && count <= 1) {
+    if normal_width <= width {
         return None;
     }
-    let buttons = footer_labels(ok, cancel, right_apply)
+    let buttons = footer_labels(ok, cancel, apply)
         .map(|(label, action)| {
             let (padding, _) = action_button_space(action == Action::Ok, &t);
-            let wrap_at = (width - padding.min(width / 8.0).floor() * 2.0).max(0.0);
+            let wrap_at = width - padding.min(width / 8.0).floor() * 2.0;
             let size = ui.painter().layout(solidcraft_ui_text::tr_label(label).to_owned(), font(action), t.form_ink, wrap_at).size();
             size.y.ceil().max(t.form_button_height).max(ui.spacing().interact_size.y)
         })
