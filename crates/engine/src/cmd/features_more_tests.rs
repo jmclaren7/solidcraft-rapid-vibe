@@ -7973,3 +7973,173 @@ fn bench_edge_mid_sampled_bodies() {
         println!("{r}");
     }
 }
+
+#[test]
+fn coil_persists_size_by_height_and_height_measure_across_json_and_params() {
+    use solidcraft_doc::{CoilHeightMeasure, CoilSizeBy, FeatureKind};
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "50 mm", "unit": "mm"}));
+    let coil_id =
+        s.execute("solid.coil", &json!({"diameter": 20, "height": "H", "pitch": 10, "section_size": 2, "name": "HeightPitch"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+    match &s.doc.feature(coil_id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, turns, pitch, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndPitch);
+            assert_eq!(height.as_deref(), Some("H"));
+            assert_eq!(*height_measure, CoilHeightMeasure::CenterLine);
+            assert_eq!(pitch.as_str(), "10");
+            assert_eq!(turns.as_str(), "(H) / (10 mm)");
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    let vol_50 = volume(&mut s);
+    let reopened_doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut reopened = Session { doc: reopened_doc.into(), ..Default::default() };
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    assert_eq!(reopened.doc.feature(coil_id).unwrap().kind, s.doc.feature(coil_id).unwrap().kind);
+    assert!((volume(&mut reopened) - vol_50).abs() < 1e-6);
+
+    run(&mut reopened, "parameters.change", json!({"name": "H", "expression": "100 mm"}));
+    let vol_100 = volume(&mut reopened);
+    assert!((vol_100 / vol_50 - 2.0).abs() < 0.05, "vol_50={vol_50}, vol_100={vol_100}");
+
+    run(&mut reopened, "parameters.rename", json!({"name": "H", "new_name": "coil_h"}));
+    match &reopened.doc.feature(coil_id).unwrap().kind {
+        FeatureKind::Coil { height, turns, .. } => {
+            assert_eq!(height.as_deref(), Some("coil_h"));
+            assert!(turns.as_str().contains("coil_h"), "turns={turns}");
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Model parameter edit on the coil's Height input directly resizes the coil body.
+    let height_param = reopened
+        .doc
+        .param_rows_with(None)
+        .into_iter()
+        .find(|r| r.source == "feature" && r.feature.as_deref() == Some("HeightPitch") && r.input == Some("Height"))
+        .unwrap()
+        .name;
+    run(&mut reopened, "parameters.change", json!({"name": height_param, "expression": "50 mm"}));
+    let vol_reset = volume(&mut reopened);
+    assert!((vol_reset - vol_50).abs() / vol_50 < 1e-6, "vol_reset={vol_reset}, vol_50={vol_50}");
+
+    // Overall height + Height and revolutions also saves and reloads cleanly.
+    let mut s_overall = Session::default();
+    let hr_id = s_overall
+        .execute(
+            "solid.coil",
+            &json!({"diameter": 20, "height": 44, "revolutions": 4, "height_measure": "overall", "section_size": 4, "name": "OverallHR"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let m = measure(&mut s_overall);
+    let min_z = m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+    let max_z = m["bodies"][0]["bbox"]["max"][2].as_f64().unwrap();
+    assert!(((max_z - min_z) - 44.0).abs() < 0.25, "overall height should be 44: min={min_z}, max={max_z}");
+    match &s_overall.doc.feature(hr_id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndRevolutions);
+            assert_eq!(height.as_deref(), Some("44"));
+            assert_eq!(*height_measure, CoilHeightMeasure::Overall);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+    let reloaded_hr = Session { doc: solidcraft_doc::Document::from_json(&s_overall.doc.to_json()).unwrap().into(), ..Default::default() };
+    assert_eq!(reloaded_hr.doc.feature(hr_id).unwrap().kind, s_overall.doc.feature(hr_id).unwrap().kind);
+}
+
+#[test]
+fn coil_inline_definition_and_timeline_edit_keep_size_by_and_height_in_sync() {
+    use solidcraft_doc::{CoilHeightMeasure, CoilSizeBy, FeatureKind};
+
+    let mut s = Session::default();
+    let id = s
+        .execute("solid.coil", &json!({"diameter": 20, "height": "H = 50", "pitch": 10, "section_size": 2, "name": "InlineCoil"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    assert!(s.doc.params.iter().any(|p| p.name == "H"), "params={:?}", s.doc.params);
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndPitch);
+            assert_eq!(height.as_deref(), Some("H"));
+            assert!(turns.as_str().contains("H"), "derived turns should reference inline param H: {turns}");
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+    let vol_50 = volume(&mut s);
+
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "100 mm"}));
+    let vol_100 = volume(&mut s);
+    assert!((vol_100 / vol_50 - 2.0).abs() < 0.05, "vol_50={vol_50}, vol_100={vol_100}");
+
+    // timeline.edit updates derived turns when height changes.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"height": 40}}));
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndPitch);
+            assert_eq!(height.as_deref(), Some("40"));
+            assert_eq!(s.doc.eval(turns, solidcraft_doc::expr::Kind::Unitless).unwrap(), 4.0);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // timeline.edit switches to height_and_revolutions and recomputes pitch.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"size_by": "height_and_revolutions", "turns": 5}}));
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, pitch, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndRevolutions);
+            assert_eq!(height.as_deref(), Some("40"));
+            assert_eq!(turns.as_str(), "5");
+            assert!((s.doc.eval(pitch, solidcraft_doc::expr::Kind::Length).unwrap() - 8.0).abs() < 1e-9);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Refuses explicit non-null height alongside revolutions_and_pitch, leaving design untouched.
+    let before = s.doc.to_json();
+    assert!(s.execute("timeline.edit", &json!({"feature": id, "set": {"size_by": "revolutions_and_pitch", "height": 30}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+
+    // Explicitly changing the derived field (`pitch`) switches back to revolutions_and_pitch.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pitch": 6}}));
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, pitch, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::RevolutionsAndPitch);
+            assert!(height.is_none());
+            assert_eq!(*height_measure, CoilHeightMeasure::CenterLine);
+            assert_eq!(pitch.as_str(), "6");
+            assert_eq!(turns.as_str(), "5");
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Infer height_and_pitch when height is passed on a revolutions_and_pitch coil, and clear on null.
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"height": 34, "height_measure": "overall", "section_size": 4}}));
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndPitch);
+            assert_eq!(height.as_deref(), Some("34"));
+            assert_eq!(*height_measure, CoilHeightMeasure::Overall);
+            assert!((s.doc.eval(turns, solidcraft_doc::expr::Kind::Unitless).unwrap() - 5.0).abs() < 1e-9);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"height": null}}));
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::RevolutionsAndPitch);
+            assert!(height.is_none());
+            assert_eq!(*height_measure, CoilHeightMeasure::CenterLine);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+}

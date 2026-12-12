@@ -7694,7 +7694,7 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.boundary_fill") => &["remove_tools"],
         Some("solid.thread") => &["modeled"],
         Some("solid.move") => &["copy"],
-        Some("solid.coil") => &["section", "section_position", "start_angle", "clockwise", "reversed"],
+        Some("solid.coil") => &["size_by", "coil_height", "height_measure", "section", "section_position", "start_angle", "clockwise", "reversed"],
         _ => &[],
     }
 }
@@ -13571,6 +13571,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             diameter,
             pitch,
             turns,
+            size_by,
+            height,
+            height_measure,
             section_size,
             section,
             position,
@@ -13601,6 +13604,21 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 at: None,
                 refs: Default::default(),
             };
+            match size_by {
+                solidcraft_engine::doc::CoilSizeBy::RevolutionsAndPitch => {}
+                solidcraft_engine::doc::CoilSizeBy::HeightAndPitch => {
+                    d.extra.insert("size_by".into(), json!("height_pitch"));
+                }
+                solidcraft_engine::doc::CoilSizeBy::HeightAndRevolutions => {
+                    d.extra.insert("size_by".into(), json!("height_revolutions"));
+                }
+            }
+            if let Some(h) = height {
+                d.extra.insert("coil_height".into(), json!(stored_length(s, h)));
+            }
+            if sketch.is_none() && *height_measure == solidcraft_engine::doc::CoilHeightMeasure::Overall {
+                d.extra.insert("height_measure".into(), json!("overall"));
+            }
             if let Some(sketch) = sketch {
                 let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
                 if let Some(inp) = d.inputs.get_mut(0) {

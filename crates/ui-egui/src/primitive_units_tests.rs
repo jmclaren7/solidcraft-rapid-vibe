@@ -1708,3 +1708,128 @@ fn coil_start_angle_steps_by_ten_degrees() {
     h.step(&json!({"click":{"handle":"dialog:Start angle down"}})).unwrap();
     assert_eq!(extra(&h), json!("0 deg"));
 }
+
+#[test]
+fn editing_a_coil_restores_size_by_typed_height_and_height_measure() {
+    use solidcraft_engine::doc::{CoilHeightMeasure, CoilSizeBy, Document, FeatureKind};
+
+    // #31021: Size by, typed height expression and height measure survive save/reopen and
+    // reopen inside Edit Coil instead of falling back to Revolutions and pitch.
+    let mut h = design("mm");
+    h.app.run("parameters.add", json!({"name": "coil_h", "expression": "45 mm", "unit": "mm"})).unwrap();
+    let hp_id =
+        h.app.run("solid.coil", json!({"diameter": 20, "height": "coil_h", "pitch": 9, "section_size": 2, "operation": "new"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+
+    // Save/reopen round-trip, then edit in UI.
+    h.app.session.doc = std::sync::Arc::new(Document::from_json(&h.app.session.doc.to_json()).unwrap());
+    h.app.session.refresh();
+    h.app.edit_feature(hp_id);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")));
+    assert_eq!(d.extra.get("coil_height"), Some(&json!("coil_h")));
+    assert!(!d.extra.contains_key("height_measure"));
+
+    // Updating only the typed height keeps Height and pitch.
+    h.step(&json!({"click": {"handle": "dialog:ui.coil_path_height"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "72"})).unwrap();
+    h.frames(2);
+    ok(&mut h);
+    match &h.app.session.doc.feature(hp_id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, turns, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndPitch);
+            assert_eq!(height.as_deref(), Some("72"));
+            assert_eq!(*height_measure, CoilHeightMeasure::CenterLine);
+            assert_eq!(h.app.session.doc.eval(turns, solidcraft_engine::doc::expr::Kind::Unitless).unwrap(), 8.0);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Height and revolutions + overall height measure in an inch design.
+    let mut h_in = design("in");
+    let hr_id = h_in
+        .app
+        .run(
+            "solid.coil",
+            json!({"diameter": 1, "height": "2 in", "revolutions": 3, "height_measure": "overall", "section_size": 0.2, "operation": "new"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h_in.app.session.doc = std::sync::Arc::new(Document::from_json(&h_in.app.session.doc.to_json()).unwrap());
+    h_in.app.session.refresh();
+    h_in.app.edit_feature(hr_id);
+    h_in.frames(3);
+    {
+        let d = h_in.app.dialog.as_ref().unwrap();
+        assert_eq!(d.extra.get("size_by"), Some(&json!("height_revolutions")));
+        assert_eq!(d.extra.get("coil_height"), Some(&json!("2 in")));
+        assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    }
+    ok(&mut h_in);
+    match &h_in.app.session.doc.feature(hr_id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::HeightAndRevolutions);
+            assert_eq!(height.as_deref(), Some("2 in"));
+            assert_eq!(*height_measure, CoilHeightMeasure::Overall);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Switching Size by back to Revolutions and pitch in Edit clears height/height_measure.
+    h_in.app.edit_feature(hr_id);
+    h_in.frames(3);
+    h_in.app.dialog.as_mut().unwrap().extra.insert("size_by".into(), json!("revolutions_pitch"));
+    h_in.frames(2);
+    ok(&mut h_in);
+    match &h_in.app.session.doc.feature(hr_id).unwrap().kind {
+        FeatureKind::Coil { size_by, height, height_measure, .. } => {
+            assert_eq!(*size_by, CoilSizeBy::RevolutionsAndPitch);
+            assert!(height.is_none());
+            assert_eq!(*height_measure, CoilHeightMeasure::CenterLine);
+        }
+        other => panic!("expected Coil: {other:?}"),
+    }
+
+    // Consecutive new Coil dialogs remember Size by, coil_height and height_measure, while
+    // editing an existing Revolutions and pitch Coil still opens in its own saved mode.
+    let mut h_new = design("mm");
+    h_new.app.preferences.remember_dialog_values = true;
+    let rp_id =
+        h_new.app.run("solid.coil", json!({"diameter": 20, "revolutions": 3, "pitch": 8, "section_size": 2, "operation": "new"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    h_new.app.start("solid.coil");
+    h_new.frames(2);
+    {
+        let d = h_new.app.dialog.as_mut().unwrap();
+        d.extra.insert("size_by".into(), json!("height_pitch"));
+        d.extra.insert("coil_height".into(), json!("48"));
+        d.extra.insert("height_measure".into(), json!("overall"));
+    }
+    type_into(&mut h_new, "diameter", "20");
+    type_into(&mut h_new, "pitch", "8");
+    type_into(&mut h_new, "section_size", "4");
+    h_new.frames(2);
+    ok(&mut h_new);
+
+    h_new.app.start("solid.coil");
+    h_new.frames(2);
+    {
+        let d = h_new.app.dialog.as_ref().unwrap();
+        assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")));
+        assert!(d.extra.contains_key("coil_height"), "{:?}", d.extra);
+        assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    }
+    h_new.app.dialog = None;
+
+    h_new.app.edit_feature(rp_id);
+    h_new.frames(3);
+    let d = h_new.app.dialog.as_ref().unwrap();
+    assert!(!d.extra.contains_key("size_by"), "{:?}", d.extra);
+    assert!(!d.extra.contains_key("coil_height"), "{:?}", d.extra);
+    assert!(!d.extra.contains_key("height_measure"), "{:?}", d.extra);
+}

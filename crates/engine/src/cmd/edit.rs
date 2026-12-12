@@ -2169,6 +2169,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
+    super::features_more::sync_coil_edit(&f.kind, &mut nf.kind, set, s, cmd)?;
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.

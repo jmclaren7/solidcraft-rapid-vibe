@@ -2979,6 +2979,13 @@ pub enum FeatureKind {
         pitch: Expr,
         #[walk(unitless = "Revolutions")]
         turns: Expr,
+        #[serde(default, skip_serializing_if = "CoilSizeBy::is_revolutions_and_pitch")]
+        size_by: CoilSizeBy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Height")]
+        height: Option<Expr>,
+        #[serde(default, skip_serializing_if = "CoilHeightMeasure::is_center_line")]
+        height_measure: CoilHeightMeasure,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Section size")]
         section_size: Option<Expr>,
@@ -4937,6 +4944,38 @@ pub enum CoilEndCut {
 impl CoilEndCut {
     fn is_axial(&self) -> bool {
         *self == Self::Axial
+    }
+}
+
+/// How a coil's pitch, revolutions and height are chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoilSizeBy {
+    #[default]
+    RevolutionsAndPitch,
+    HeightAndPitch,
+    HeightAndRevolutions,
+}
+
+impl CoilSizeBy {
+    fn is_revolutions_and_pitch(&self) -> bool {
+        *self == Self::RevolutionsAndPitch
+    }
+}
+
+/// Which height a coil's typed `height` expression measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoilHeightMeasure {
+    #[default]
+    #[serde(alias = "centre_line")]
+    CenterLine,
+    Overall,
+}
+
+impl CoilHeightMeasure {
+    fn is_center_line(&self) -> bool {
+        *self == Self::CenterLine
     }
 }
 
