@@ -1820,6 +1820,58 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     }
 }
 
+/// A tool card whose translated Cancel, Apply and Done are wider than the card asks its host for
+/// the width their one row needs, and at that width none starts outside the card (#29323);
+/// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.
+#[test]
+fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
+    for (ok, apply, cancel, wider) in
+        [("Done", "Apply", "Cancel", false), ("Finish this operation", "Apply and keep the tool open", "Cancel without applying", true)]
+    {
+        let ctx = crate::test_support::context();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let design = Tokens::get().form_card_width;
+        let grow_key = egui::Id::unique("row_of_actions_grow");
+        let asked = || ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key))).unwrap_or(0.0);
+        for _ in 0..3 {
+            registry::clear_handles();
+            let width = design.max(asked());
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
+                    .actions(ok, cancel)
+                    .width(width)
+                    .grow_label(grow_key);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "row_of_actions",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: Some(apply),
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus { text: None, busy: true, applying: false }
+                    });
+                });
+            });
+        }
+        assert_eq!(asked() > design, wider, "{ok}: asked for {} of {design}", asked());
+        let footer = registry::rect_of("dialog:footer").unwrap();
+        let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
+        assert_eq!(footer.height(), Tokens::get().form_footer_height);
+        assert!(vp.contains_rect(footer), "{ok}: {footer:?}");
+        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{ok}: {targets:?} in {footer:?}");
+        assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
+        let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
+        assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
+    }
+}
+
 #[test]
 fn adjoining_compact_frames_share_one_stroke_and_only_exposed_corners_round() {
     use crate::DockEdges;
@@ -2358,189 +2410,38 @@ fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
     }
 }
 
-/// #29323: a tool card whose translated footer buttons (such as German Fertig, Anwenden,
-/// Abbrechen on a 264 pt Fillet card) do not fit in one row stacks them inside the footer band
-/// instead of letting the leftmost button run past the card's left edge; English and wider cards
-/// keep the single-row footer.
+/// What a card reports it wanted beyond its room (`Panel::wanted_height`, which places a card
+/// docked by its bottom edge): the body the room cut off; nothing for a body held to a set height
+/// or row count, which hides the rest by design; nothing once the card is folded.
 #[test]
-fn feature_card_footer_stacks_wide_translated_buttons_without_clipping() {
-    let t = Tokens::get();
-    for layout in [crate::LayoutMode::Floating, crate::LayoutMode::Docked] {
-        for rows in [8usize, 40usize] {
-            for (case, width, ok_label, apply_label, cancel_label, stacked) in [
-                ("en_default", t.form_card_width, "Done", "Apply", "Cancel", false),
-                ("de_done_default", t.form_card_width, "Fertig", "Anwenden", "Abbrechen", true),
-                ("de_ok_default", t.form_card_width, "OK", "Anwenden", "Abbrechen", true),
-                ("de_wide_card", t.form_card_width + 64.0, "Fertig", "Anwenden", "Abbrechen", false),
-            ] {
-                let ctx = crate::test_support::context();
-                let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-                let run = |events: Vec<egui::Event>| {
-                    registry::clear_handles();
-                    let mut outcome = (false, Action::None);
-                    crate::test_support::raw_frame(
-                        &ctx,
-                        egui::RawInput { screen_rect: Some(vp), events, focused: true, ..Default::default() },
-                        |_| {
-                            DialogButtons::Bottom.publish(&ctx);
-                            let side = crate::frame::Side::Right;
-                            let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-                            let panel = Panel::new(
-                                "Fillet",
-                                egui::Id::unique(("tool_footer", layout as u8, rows, case)),
-                                anchor,
-                                vp,
-                                side,
-                                Panel::feature_frame(&ctx, layout, side),
-                            )
-                            .width(width)
-                            .actions(ok_label, cancel_label);
-                            panel.window(&ctx).show(&ctx, |ui| {
-                                let heading = FeatureOptions {
-                                    icon: "fillet",
-                                    title: "Fillet",
-                                    drag_key: "tool_footer",
-                                    moved: egui::Vec2::ZERO,
-                                    docked: anchor,
-                                    apply_label: Some(apply_label),
-                                };
-                                outcome = panel.feature(ui, heading, false, true, |ui| {
-                                    for i in 0..rows {
-                                        text(ui, &format!("Input {i}"), Text::Note("row"));
-                                    }
-                                    ComputeStatus { text: None, busy: false, applying: false }
-                                });
-                            });
-                        },
-                    );
-                    outcome
-                };
-                for _ in 0..3 {
-                    run(Vec::new());
-                }
-                let footer = registry::rect_of("dialog:footer").expect("footer rect");
-                let actions = registry::rect_of("dialog:footer:actions").expect("footer actions rect");
-                let body = registry::rect_of("dialog:body:viewport").expect("body viewport rect");
-                let content_height = registry::count_of("dialog:body:content_height").expect("body content height") as f32;
-                let shown_body_bottom = body.top() + body.height().min(content_height);
-                let ok = registry::rect_of("dialog:ok").expect("ok button rect");
-                let apply = registry::rect_of("dialog:apply").expect("apply button rect");
-                let cancel = registry::rect_of("dialog:cancel").expect("cancel button rect");
-                assert!(vp.contains_rect(footer), "{layout:?} rows={rows} {case}: footer {footer:?} inside viewport {vp:?}");
-                assert!(
-                    shown_body_bottom <= footer.top() + 0.5,
-                    "{layout:?} rows={rows} {case}: body bottom {shown_body_bottom} clear of footer {footer:?}"
-                );
-                for (name, rect) in [("ok", ok), ("apply", apply), ("cancel", cancel)] {
-                    assert!(footer.contains_rect(rect), "{layout:?} rows={rows} {case}: {name} {rect:?} clipped by footer {footer:?}");
-                    assert!(actions.contains_rect(rect), "{layout:?} rows={rows} {case}: {name} {rect:?} clipped by actions {actions:?}");
-                }
-                if stacked {
-                    assert!(
-                        footer.height() > t.form_footer_height,
-                        "{layout:?} rows={rows} {case}: expected stacked footer height, got {}",
-                        footer.height()
-                    );
-                    assert!(
-                        ok.bottom() <= apply.top() && apply.bottom() <= cancel.top(),
-                        "{layout:?} rows={rows} {case}: vertical stack {ok:?}, {apply:?}, {cancel:?}"
-                    );
-                } else {
-                    assert_eq!(footer.height(), t.form_footer_height, "{layout:?} rows={rows} {case}: expected single-row footer");
-                    assert!(
-                        cancel.right() <= apply.left() && apply.right() <= ok.left(),
-                        "{layout:?} rows={rows} {case}: single row {cancel:?}, {apply:?}, {ok:?}"
-                    );
-                }
-                for (target, expected) in [(ok, Action::Ok), (apply, Action::Apply), (cancel, Action::Cancel)] {
-                    run(crate::test_support::pointer(target.center(), true));
-                    assert_eq!(
-                        run(crate::test_support::pointer(target.center(), false)).1,
-                        expected,
-                        "{layout:?} rows={rows} {case}: click {expected:?}"
-                    );
-                }
-                run(Vec::new());
-                assert_eq!(run(crate::test_support::key(egui::Key::Enter)).1, Action::Ok, "{layout:?} rows={rows} {case}: Enter");
-                run(Vec::new());
-                assert_eq!(run(crate::test_support::key(egui::Key::Escape)).1, Action::Cancel, "{layout:?} rows={rows} {case}: Escape");
-            }
-        }
-    }
-}
-
-/// Pinned-diagram tool cards place their secondary action in the footer's left slot and keep
-/// OK/Cancel on the right; when all three do not fit on one row, OK and Cancel stack cleanly
-/// so the secondary action and Cancel stay inside the footer.
-#[test]
-fn feature_card_with_diagram_stacks_right_actions_when_secondary_left_needs_room() {
-    let t = Tokens::get();
-    for (case, width, ok_label, apply_label, cancel_label, stacked) in [
-        ("en_wide", t.form_card_width * 1.5, "OK", "New weld bead", "Cancel", false),
-        ("de_diagram", t.form_card_width + 2.0 * t.space_24, "OK", "Neue Schweißraupe", "Abbrechen", true),
-    ] {
-        let ctx = crate::test_support::context();
-        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
-        let run = |events: Vec<egui::Event>| {
-            registry::clear_handles();
-            let mut outcome = (false, Action::None);
-            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), events, focused: true, ..Default::default() }, |_| {
-                DialogButtons::Bottom.publish(&ctx);
-                let side = crate::frame::Side::Right;
-                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-                let panel = Panel::new(
-                    "Weld",
-                    egui::Id::unique(("diagram_footer", case)),
-                    anchor,
-                    vp,
-                    side,
-                    Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side),
-                )
-                .width(width)
-                .actions(ok_label, cancel_label);
+fn a_card_wants_only_the_height_its_room_cut_off() {
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 300.0));
+    let side = crate::frame::Side::Right;
+    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+    let id = egui::Id::unique("wanted_height");
+    let draw = |shape: &dyn Fn(Panel<'static>) -> Panel<'static>, collapsed: bool| {
+        for _ in 0..3 {
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let panel = shape(Panel::new("Hole", id, anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side)));
                 panel.window(&ctx).show(&ctx, |ui| {
-                    let heading = FeatureOptions {
-                        icon: "weld",
-                        title: "Weld",
-                        drag_key: "diagram_footer",
-                        moved: egui::Vec2::ZERO,
-                        docked: anchor,
-                        apply_label: Some(apply_label),
-                    };
-                    outcome = panel.feature_with_diagram(
-                        ui,
-                        heading,
-                        (false, true),
-                        |ui| {
-                            text(ui, "Input", Text::Note("row"));
-                            ComputeStatus { text: None, busy: false, applying: false }
-                        },
-                        (48.0, |_| {}),
-                    );
+                    let heading =
+                        FeatureOptions { icon: "hole", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
+                    let mut folded = collapsed;
+                    panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
+                        for row in 0..40 {
+                            text(ui, &format!("Row {row}"), Text::Note("row"));
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
                 });
             });
-            outcome
-        };
-        for _ in 0..3 {
-            run(Vec::new());
         }
-        let footer = registry::rect_of("dialog:footer").expect("footer rect");
-        let actions = registry::rect_of("dialog:footer:actions").expect("footer actions rect");
-        let ok = registry::rect_of("dialog:ok").expect("ok rect");
-        let apply = registry::rect_of("dialog:apply").expect("apply rect");
-        let cancel = registry::rect_of("dialog:cancel").expect("cancel rect");
-        for (name, rect) in [("ok", ok), ("apply", apply), ("cancel", cancel)] {
-            assert!(footer.contains_rect(rect) && actions.contains_rect(rect), "{case}: {name} {rect:?} inside {actions:?}");
-        }
-        assert!(apply.right() <= ok.left() && apply.right() <= cancel.left(), "{case}: left apply {apply:?} clear of {ok:?}, {cancel:?}");
-        if stacked {
-            assert!(footer.height() > t.form_footer_height, "{case}: expected stacked footer height, got {}", footer.height());
-            assert!(ok.bottom() <= cancel.top(), "{case}: ok {ok:?} above cancel {cancel:?}");
-        } else {
-            assert_eq!(footer.height(), t.form_footer_height, "{case}: expected single-row footer");
-            assert!(cancel.right() <= ok.left(), "{case}: single row {cancel:?}, {ok:?}");
-        }
-        run(crate::test_support::pointer(apply.center(), true));
-        assert_eq!(run(crate::test_support::pointer(apply.center(), false)).1, Action::Apply, "{case}: click Apply");
-    }
+        Panel::wanted_height(&ctx, id)
+    };
+    assert!(draw(&|p| p, false) > 100.0, "a long body in a short room wants the rest");
+    assert_eq!(draw(&|p| p, true), 0.0, "folded, it wants nothing");
+    assert!(draw(&|p| p, false) > 100.0);
+    assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
+    assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
 }

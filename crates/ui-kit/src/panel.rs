@@ -783,6 +783,12 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// Where a card with [`Self::grow_label`] publishes the card width its row of footer actions
+    /// needs in the current language (0 when it has no such row), for the host to widen it to.
+    pub fn actions_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("actions_width")
+    }
+
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
     /// leaves the primary action out (a card that only closes, e.g. Measure).
     pub fn actions(mut self, ok: &'a str, cancel: &'a str) -> Self {
@@ -811,6 +817,13 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// How much taller the card with this `id` wanted to be on the last frame than it was: the
+    /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
+    /// its whole height.
+    pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -836,8 +849,7 @@ impl<'a> Panel<'a> {
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
         let t = Tokens::get();
-        let footer_height = ctx.data(|d| d.get_temp::<f32>(self.id.with("footer_height"))).unwrap_or(t.form_footer_height).max(t.form_footer_height);
-        let chrome = t.form_header_height + footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
     }
 
@@ -1008,15 +1020,26 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            let stacked_height = if top.is_some() {
-                None
-            } else {
-                super::actions::stacked_footer_height_for(ui, self.ok, self.cancel, heading.apply_label, valid, pinned)
-            };
-            let footer_height = if top.is_some() { 0.0 } else { stacked_height.unwrap_or(t.form_footer_height) };
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(self.id.with("footer_height"), footer_height.max(t.form_footer_height));
-            });
+            if let Some(key) = self.grow_key {
+                // Translated Cancel, Apply and Done wider than the card (#29323): the card width
+                // their one row needs is published beside the label growth, and the host widens
+                // the card to it. A card with its own left control or a pinned Apply keeps its width.
+                let needed = if top.is_none() && !pinned && left.is_none() {
+                    let chrome = (self.width - ui.available_width()).max(0.0);
+                    super::actions::footer_row_width(ui, self.ok, self.cancel, heading.apply_label) + chrome
+                } else {
+                    0.0
+                };
+                let key = Self::actions_width_key(key);
+                let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+                // Only a change the host acts on draws the frame again: a row that fits the card
+                // as it is asks for no second pass.
+                if (needed.max(self.width) - previous.max(self.width)).abs() > 0.5 {
+                    ui.ctx().request_discard("dialog actions width");
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key, needed));
+            }
+            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
             let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
@@ -1027,6 +1050,7 @@ impl<'a> Panel<'a> {
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
+                ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
                 ComputeStatus { text: None, busy: disabled, applying: disabled }
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(fields_rect), |ui| {
@@ -1059,6 +1083,13 @@ impl<'a> Panel<'a> {
                         if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(self.id.with("body_height"), shown);
+                        // Only what the room cut off: a body held to a set height or row count
+                        // hides the rest by design.
+                        let cap = match self.body_height {
+                            Some(height) => height,
+                            None => self.body_rows.map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
+                        };
+                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1107,7 +1138,7 @@ impl<'a> Panel<'a> {
             let corners = self.positioned_frame(ui.ctx()).corner_radius;
             // The spinner sits in the footer's own row, at its side inset and on the buttons' centre
             // line, in the slot the status text leaves for it.
-            let action = super::actions::draw_footer(
+            let action = super::actions::footer_with_left(
                 ui,
                 self.ok,
                 self.cancel,
@@ -1120,7 +1151,6 @@ impl<'a> Panel<'a> {
                     nothing_to_apply: pinned && (!valid || state.applying),
                     ..Default::default()
                 },
-                stacked_height,
                 |ui| {
                     if let Some(left) = left {
                         left(ui);
