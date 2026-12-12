@@ -209,16 +209,6 @@ pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     open_found_rows(app, rows);
 }
 
-/// Show the Browser and open the root Joints folder.
-pub(crate) fn reveal_joints(app: &mut SolveApp) {
-    sync_reveals(app);
-    app.tree.search.clear();
-    app.ui.show_browser = true;
-    reveal_shared_panel(app, "browser");
-    set_open(app, "c0", true, true);
-    set_open(app, "c0/joints", true, true);
-}
-
 /// What the last Find in Browser found.
 struct Found {
     /// The body, by its name in the world.
