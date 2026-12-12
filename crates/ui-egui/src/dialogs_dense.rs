@@ -1242,7 +1242,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                         let note = tr!("ui.fillet_continuity_curvature_note");
                         let levels = fillet_levels(level);
                         let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                        solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
+                        solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                            render(host, [field])
+                        });
                         rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                     }
                     if previous != rtype {
