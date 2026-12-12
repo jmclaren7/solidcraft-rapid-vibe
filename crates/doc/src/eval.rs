@@ -20562,6 +20562,9 @@ fn feature_tools_with_constructor(
             diameter,
             pitch,
             turns,
+            size_by,
+            height,
+            height_measure,
             section_size,
             section,
             position,
@@ -20655,8 +20658,6 @@ fn feature_tools_with_constructor(
             // Reversed grows the coil against its axis and keeps its hand: it turns about the
             // reversed axis as well as climbing along it, where a negated pitch would mirror it.
             let k = if *reversed { -k } else { k };
-            let p = val(vals, pitch, Kind::Length)?;
-            let n = val(vals, turns, Kind::Unitless)?;
             if sketch.is_some()
                 && (diameter.is_some()
                     || section_size.is_some()
@@ -20670,10 +20671,40 @@ fn feature_tools_with_constructor(
                         .into(),
                 ));
             }
+            if sketch.is_some() && !matches!(height_measure, crate::CoilHeightMeasure::CenterLine) {
+                return Err(DocError::Invalid(
+                    "`height_measure: overall` does not apply with `sketch`: give the sketch's coil its centre-line height".into(),
+                ));
+            }
             if sketch.is_none() && !matches!(profiles, ProfileSel::All) {
                 return Err(DocError::Invalid("a coil's `profiles` need a `sketch`".into()));
             }
             if let Some(sk) = sketch {
+                if matches!(height_measure, crate::CoilHeightMeasure::Overall)
+                    && (height.is_none() || matches!(size_by, crate::CoilSizeBy::RevolutionsAndPitch))
+                {
+                    return Err(DocError::Invalid("`height_measure: overall` needs `height`".into()));
+                }
+                let (p, n) = match (*size_by, height) {
+                    (crate::CoilSizeBy::RevolutionsAndPitch, _) => (val(vals, pitch, Kind::Length)?, val(vals, turns, Kind::Unitless)?),
+                    (_, None) => return Err(DocError::Invalid("a height-sized coil requires `height`".into())),
+                    (crate::CoilSizeBy::HeightAndPitch, Some(h_expr)) => {
+                        let h = val(vals, h_expr, Kind::Length)?;
+                        let p = val(vals, pitch, Kind::Length)?;
+                        if p == 0.0 || !p.is_finite() {
+                            return Err(DocError::Expr("division by zero".into()));
+                        }
+                        (p, h / p)
+                    }
+                    (crate::CoilSizeBy::HeightAndRevolutions, Some(h_expr)) => {
+                        let h = val(vals, h_expr, Kind::Length)?;
+                        let n = val(vals, turns, Kind::Unitless)?;
+                        if !(n > 0.0) || !n.is_finite() {
+                            return Err(DocError::Invalid("the coil revolutions must be positive".into()));
+                        }
+                        (h / n, n)
+                    }
+                };
                 let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
                 let regions = select_profiles(&ss, profiles)?;
@@ -20697,9 +20728,6 @@ fn feature_tools_with_constructor(
             };
             let section_size = section_size.as_ref().ok_or_else(|| DocError::Invalid("a coil needs a `sketch` or a `section_size`".into()))?;
             let s = val(vals, section_size, Kind::Length)?;
-            if !(d > 0.0 && s > 0.0 && n > 0.0) {
-                return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
-            }
             // How far the section reaches across the diameter: a triangle of side `s` is its
             // height deep, its point toward the axis.
             let depth = match section {
@@ -20707,9 +20735,71 @@ fn feature_tools_with_constructor(
                 crate::CoilSection::Circular | crate::CoilSection::Square => s,
             };
             let r = d / 2.0 + f64::from(*position) * depth / 2.0;
-            if r <= depth / 2.0 {
-                return Err(DocError::Invalid("the section reaches the coil's axis".into()));
-            }
+            let (p, n) = match (*size_by, height) {
+                (crate::CoilSizeBy::RevolutionsAndPitch, _) => {
+                    if matches!(height_measure, crate::CoilHeightMeasure::Overall) {
+                        return Err(DocError::Invalid("`height_measure: overall` needs `height`".into()));
+                    }
+                    let p = val(vals, pitch, Kind::Length)?;
+                    let n = val(vals, turns, Kind::Unitless)?;
+                    if !(d > 0.0 && s > 0.0 && n > 0.0) {
+                        return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+                    }
+                    if r <= depth / 2.0 {
+                        return Err(DocError::Invalid("the section reaches the coil's axis".into()));
+                    }
+                    (p, n)
+                }
+                (_, None) => return Err(DocError::Invalid("a height-sized coil requires `height`".into())),
+                (crate::CoilSizeBy::HeightAndRevolutions, Some(h_expr)) => {
+                    let h_raw = val(vals, h_expr, Kind::Length)?;
+                    let n = val(vals, turns, Kind::Unitless)?;
+                    if !(d > 0.0 && s > 0.0 && n > 0.0) {
+                        return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+                    }
+                    if r <= depth / 2.0 {
+                        return Err(DocError::Invalid("the section reaches the coil's axis".into()));
+                    }
+                    let h = match height_measure {
+                        crate::CoilHeightMeasure::CenterLine => h_raw,
+                        crate::CoilHeightMeasure::Overall => match end_cut {
+                            crate::CoilEndCut::Axial => h_raw - s,
+                            crate::CoilEndCut::Square => {
+                                return Err(DocError::Invalid("`height_measure: overall` with square ends needs `pitch` beside `height`".into()));
+                            }
+                        },
+                    };
+                    (h / n, n)
+                }
+                (crate::CoilSizeBy::HeightAndPitch, Some(h_expr)) => {
+                    let h_raw = val(vals, h_expr, Kind::Length)?;
+                    let p = val(vals, pitch, Kind::Length)?;
+                    if !(d > 0.0 && s > 0.0) {
+                        return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+                    }
+                    if p == 0.0 || !p.is_finite() {
+                        return Err(DocError::Expr("division by zero".into()));
+                    }
+                    if r <= depth / 2.0 {
+                        return Err(DocError::Invalid("the section reaches the coil's axis".into()));
+                    }
+                    let h = match height_measure {
+                        crate::CoilHeightMeasure::CenterLine => h_raw,
+                        crate::CoilHeightMeasure::Overall => match end_cut {
+                            crate::CoilEndCut::Axial => h_raw - s,
+                            crate::CoilEndCut::Square => {
+                                let slope = p / (std::f64::consts::PI * 2.0 * r);
+                                h_raw - s / (1.0 + slope * slope).sqrt()
+                            }
+                        },
+                    };
+                    let n = h / p;
+                    if !(n > 0.0) {
+                        return Err(DocError::Invalid("the coil diameter, section size and revolutions must be positive".into()));
+                    }
+                    (p, n)
+                }
+            };
             let a0 = match start_angle {
                 Some(e) => val(vals, e, Kind::Angle)?,
                 None => 0.0,

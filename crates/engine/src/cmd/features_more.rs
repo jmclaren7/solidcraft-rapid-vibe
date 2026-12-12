@@ -9,9 +9,7 @@ use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use super::features::{
-    add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, length_operands, plane_param, point_param, typed_length_unit,
-};
+use super::features::{add_face_feature, add_feature, axis_expr_param, check_expr, feature_sketch, plane_param, point_param, typed_length_unit};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
 use crate::schema::features::FeatureResult;
@@ -139,34 +137,58 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, &d, Kind::Length, cmd, "diameter")?;
         Some(d)
     };
-    // What the overall height works out from: the typed diameter, else the picked one now.
-    let sized;
-    let p = match picked_diameter {
-        Some(d) => {
-            let mut with = p.clone();
-            with["diameter"] = serde_json::json!(format!("{d} mm"));
-            sized = with;
-            &sized
-        }
-        None => p,
-    };
+    let eff_diameter: Option<Expr> = picked_diameter.map(|d| format!("{d} mm").into()).or_else(|| diameter.clone());
     let turns = match coil_expr(p, "revolutions", cmd)? {
         Some(n) => Some(n),
         None => coil_expr(p, "turns", cmd)?,
     };
-    let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
-    let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
+    let (raw_height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    if let Some(ref h) = raw_height {
+        check_expr(s, h, Kind::Length, cmd, "height")?;
+    }
+    let height_measure = match str_(p, "height_measure").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("center_line" | "centre_line") => solidcraft_doc::CoilHeightMeasure::CenterLine,
+        Some("overall") => solidcraft_doc::CoilHeightMeasure::Overall,
+        Some(o) => return Err(bad(cmd, format!("unknown height measure `{o}` (center_line or overall)"))),
+    };
+    if height_measure == solidcraft_doc::CoilHeightMeasure::Overall {
+        if profile_mode {
+            return Err(bad(cmd, "`height_measure: overall` does not apply with `sketch`: give the sketch's coil its centre-line height"));
+        }
+        if raw_height.is_none() {
+            return Err(bad(cmd, "`height_measure: overall` needs `height`"));
+        }
+    }
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
-    let (turns, pitch) = match (turns, height, pitch) {
-        (Some(n), _, Some(pt)) => (n, pt),
-        (Some(n), Some(h), None) => {
-            let [h] = length_operands(s, [(&h, &unit)]);
-            (n.clone(), format!("({h}) / ({})", solidcraft_doc::expr::without_formula_marker(&n)).into())
+    let (turns, pitch, size_by, height, height_measure) = match (turns, raw_height, pitch) {
+        (Some(n), raw_h, Some(pt)) => {
+            if height_measure == solidcraft_doc::CoilHeightMeasure::Overall
+                && let Some(ref h) = raw_h
+            {
+                let _ = coil_overall_height_from_params(s, p, cmd, h, Some(&pt), eff_diameter.as_ref(), &unit)?;
+            }
+            (n, pt, solidcraft_doc::CoilSizeBy::RevolutionsAndPitch, None, solidcraft_doc::CoilHeightMeasure::CenterLine)
         }
-        (None, Some(h), Some(pt)) => {
-            let [h, by] = length_operands(s, [(&h, &unit), (&pt, &unit)]);
-            (format!("({h}) / ({by})").into(), pt)
+        (Some(n), Some(raw_h), None) => {
+            let cl_h = if height_measure == solidcraft_doc::CoilHeightMeasure::Overall {
+                coil_overall_height_from_params(s, p, cmd, &raw_h, None, eff_diameter.as_ref(), &unit)?
+            } else {
+                coil_operand_expr(&raw_h)
+            };
+            let [h] = coil_length_operands(&s.doc, [(&cl_h, &unit)]);
+            let n_op = coil_operand_expr(&n);
+            (n, format!("({h}) / ({n_op})").into(), solidcraft_doc::CoilSizeBy::HeightAndRevolutions, Some(raw_h), height_measure)
+        }
+        (None, Some(raw_h), Some(pt)) => {
+            let cl_h = if height_measure == solidcraft_doc::CoilHeightMeasure::Overall {
+                coil_overall_height_from_params(s, p, cmd, &raw_h, Some(&pt), eff_diameter.as_ref(), &unit)?
+            } else {
+                coil_operand_expr(&raw_h)
+            };
+            let pt_op = coil_operand_expr(&pt);
+            let [h, by] = coil_length_operands(&s.doc, [(&cl_h, &unit), (&pt_op, &unit)]);
+            (format!("({h}) / ({by})").into(), pt, solidcraft_doc::CoilSizeBy::HeightAndPitch, Some(raw_h), height_measure)
         }
         _ => return Err(bad(cmd, "give two of `revolutions`, `height` and `pitch`")),
     };
@@ -215,6 +237,9 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             diameter,
             pitch,
             turns,
+            size_by,
+            height,
+            height_measure,
             section_size,
             section,
             position,
@@ -1126,41 +1151,350 @@ fn boundary_fill_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// reaches along the axis: in a plane through the axis (axial ends) that is the section's size; across
 /// the wire (square ends) it is the size times the cosine of the pitch angle, the wire's slope at the
 /// section's centre. `None` for the centre-line height, as `height` gives it.
-fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height: Option<Expr>, pitch: Option<&Expr>) -> Result<Option<Expr>> {
-    match str_(p, "height_measure").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("center_line" | "centre_line") => return Ok(None),
-        Some("overall") => {}
-        Some(o) => return Err(bad(cmd, format!("unknown height measure `{o}` (center_line or overall)"))),
+fn coil_operand_expr(e: &Expr) -> Expr {
+    let raw = solidcraft_doc::expr::without_formula_marker(e);
+    let inner = solidcraft_doc::expr::definition(raw).map_or(raw, |(_, rhs)| rhs.trim());
+    solidcraft_doc::expr::without_formula_marker(inner).into()
+}
+
+fn coil_length_operands<const N: usize>(doc: &solidcraft_doc::Document, operands: [(&str, &str); N]) -> [String; N] {
+    use solidcraft_doc::expr::{is_bare_number, without_formula_marker};
+    let follows = operands.iter().any(|(e, _)| !is_bare_number(e) && doc.eval(e, Kind::Unitless).is_ok());
+    operands.map(|(e, unit)| {
+        let operand = without_formula_marker(e).trim();
+        if !follows && is_bare_number(e) { format!("{operand} {unit}") } else { operand.to_string() }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coil_height_center_line(
+    doc: &solidcraft_doc::Document,
+    height_measure: solidcraft_doc::CoilHeightMeasure,
+    raw_height: &Expr,
+    pitch: Option<&Expr>,
+    diameter: Option<&Expr>,
+    section_size: Option<&Expr>,
+    section: solidcraft_doc::CoilSection,
+    position: i8,
+    end_cut: solidcraft_doc::CoilEndCut,
+    profile_mode: bool,
+    unit: &str,
+    cmd: &str,
+) -> Result<Expr> {
+    if height_measure == solidcraft_doc::CoilHeightMeasure::CenterLine {
+        return Ok(coil_operand_expr(raw_height));
     }
     if profile_mode {
         return Err(bad(cmd, "`height_measure: overall` does not apply with `sketch`: give the sketch's coil its centre-line height"));
     }
-    let Some(h) = height else { return Err(bad(cmd, "`height_measure: overall` needs `height`")) };
-    let unit = typed_length_unit(s);
-    let size = req_expr(cmd, p, "section_size")?;
-    let square = str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square"));
-    if !square {
-        let [h, size] = length_operands(s, [(&h, &unit), (&size, &unit)]);
-        return Ok(Some(format!("({h}) - ({size})").into()));
+    let Some(size) = section_size else {
+        return Err(bad(cmd, "missing section_size"));
+    };
+    let h_op = coil_operand_expr(raw_height);
+    let s_op = coil_operand_expr(size);
+    if end_cut != solidcraft_doc::CoilEndCut::Square {
+        let [h, size] = coil_length_operands(doc, [(&h_op, unit), (&s_op, unit)]);
+        return Ok(format!("({h}) - ({size})").into());
     }
     // Square ends: the pitch angle needs the pitch, which with `revolutions` would itself come from
     // the height this works out.
     let Some(pitch) = pitch else {
         return Err(bad(cmd, "`height_measure: overall` with square ends needs `pitch` beside `height`"));
     };
-    let diameter = req_expr(cmd, p, "diameter")?;
-    let position = match str_(p, "section_position").map(str::to_ascii_lowercase).as_deref() {
-        Some("inside") => "-1",
-        Some("outside") => "1",
+    let Some(diameter) = diameter else {
+        return Err(bad(cmd, "missing diameter"));
+    };
+    let pt_op = coil_operand_expr(pitch);
+    let d_op = coil_operand_expr(diameter);
+    let pos = match position {
+        -1 => "-1",
+        1 => "1",
         _ => "0",
     };
     // How far the section reaches across the diameter, as the Coil builds it: a square's or a
     // circle's size, a triangle's height (its point toward the axis).
-    let triangle = str_(p, "section").is_some_and(|k| k.eq_ignore_ascii_case("triangle") || k.eq_ignore_ascii_case("triangular"));
-    let depth = if triangle { " * sqrt(3) / 2" } else { "" };
-    let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
+    let depth = match section {
+        solidcraft_doc::CoilSection::Triangle => " * sqrt(3) / 2",
+        solidcraft_doc::CoilSection::Circular | solidcraft_doc::CoilSection::Square => "",
+    };
+    let [h, size, pitch, diameter] = coil_length_operands(doc, [(&h_op, unit), (&s_op, unit), (&pt_op, unit), (&d_op, unit)]);
     // The section's centre runs round a circle of diameter `diameter + position * depth`.
-    Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
+    Ok(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {pos} * ({size}){depth})))^2)").into())
+}
+
+fn coil_overall_height_from_params(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    raw_height: &Expr,
+    pitch: Option<&Expr>,
+    eff_diameter: Option<&Expr>,
+    unit: &str,
+) -> Result<Expr> {
+    let size = req_expr(cmd, p, "section_size")?;
+    let square = str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square"));
+    let end_cut = if square { solidcraft_doc::CoilEndCut::Square } else { solidcraft_doc::CoilEndCut::Axial };
+    let diameter = if square {
+        Some(match eff_diameter {
+            Some(d) => d.clone(),
+            None => req_expr(cmd, p, "diameter")?,
+        })
+    } else {
+        None
+    };
+    let position = match str_(p, "section_position").map(str::to_ascii_lowercase).as_deref() {
+        Some("inside") => -1,
+        Some("outside") => 1,
+        _ => 0,
+    };
+    let section = if str_(p, "section").is_some_and(|k| k.eq_ignore_ascii_case("triangle") || k.eq_ignore_ascii_case("triangular")) {
+        solidcraft_doc::CoilSection::Triangle
+    } else {
+        solidcraft_doc::CoilSection::Circular
+    };
+    coil_height_center_line(
+        &s.doc,
+        solidcraft_doc::CoilHeightMeasure::Overall,
+        raw_height,
+        pitch,
+        diameter.as_ref(),
+        Some(&size),
+        section,
+        position,
+        end_cut,
+        false,
+        unit,
+        cmd,
+    )
+}
+
+pub(super) fn sync_coil_edit(
+    before: &solidcraft_doc::FeatureKind,
+    after: &mut solidcraft_doc::FeatureKind,
+    set: &Value,
+    s: &Session,
+    cmd: &str,
+) -> Result<()> {
+    let Some(set) = set.as_object() else {
+        return Ok(());
+    };
+    let solidcraft_doc::FeatureKind::Coil { size_by: prev_size_by, .. } = before else {
+        return Ok(());
+    };
+    let solidcraft_doc::FeatureKind::Coil {
+        axis_ref,
+        sketch,
+        diameter,
+        pitch,
+        turns,
+        size_by,
+        height,
+        height_measure,
+        section_size,
+        section,
+        position,
+        end_cut,
+        ..
+    } = after
+    else {
+        return Ok(());
+    };
+    let set_size_by = set.contains_key("size_by");
+    let set_height_present = set.contains_key("height");
+    let set_height_null = set.get("height").is_some_and(Value::is_null);
+    let set_height_empty_str = set.get("height").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty());
+    let set_height_value = set.get("height").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty()));
+    let set_turns = set.get("turns").is_some_and(|v| !v.is_null());
+    let set_pitch = set.get("pitch").is_some_and(|v| !v.is_null());
+    let set_height_measure = set.get("height_measure").is_some_and(|v| !v.is_null());
+
+    if set_size_by && *size_by == solidcraft_doc::CoilSizeBy::RevolutionsAndPitch && set_height_value {
+        return Err(bad(cmd, "clear `height` or choose `height_and_pitch` or `height_and_revolutions` for `size_by`"));
+    }
+
+    if set_height_null || set_height_empty_str {
+        if set_size_by && *size_by != solidcraft_doc::CoilSizeBy::RevolutionsAndPitch {
+            return Err(bad(cmd, "a height-sized coil requires `height`"));
+        }
+        *size_by = solidcraft_doc::CoilSizeBy::RevolutionsAndPitch;
+        *height = None;
+        if !set_height_measure {
+            *height_measure = solidcraft_doc::CoilHeightMeasure::CenterLine;
+        }
+    } else if set_size_by && *size_by == solidcraft_doc::CoilSizeBy::RevolutionsAndPitch {
+        *height = None;
+        if !set_height_measure {
+            *height_measure = solidcraft_doc::CoilHeightMeasure::CenterLine;
+        }
+    } else if set_height_value && !set_size_by && *prev_size_by == solidcraft_doc::CoilSizeBy::RevolutionsAndPitch {
+        *size_by =
+            if set_turns && !set_pitch { solidcraft_doc::CoilSizeBy::HeightAndRevolutions } else { solidcraft_doc::CoilSizeBy::HeightAndPitch };
+    } else if !set_size_by
+        && !set_height_present
+        && ((*prev_size_by == solidcraft_doc::CoilSizeBy::HeightAndPitch && set_turns)
+            || (*prev_size_by == solidcraft_doc::CoilSizeBy::HeightAndRevolutions && set_pitch))
+    {
+        *size_by = solidcraft_doc::CoilSizeBy::RevolutionsAndPitch;
+        *height = None;
+        if !set_height_measure {
+            *height_measure = solidcraft_doc::CoilHeightMeasure::CenterLine;
+        }
+    }
+
+    if *height_measure == solidcraft_doc::CoilHeightMeasure::Overall {
+        if sketch.is_some() {
+            return Err(bad(cmd, "`height_measure: overall` does not apply with `sketch`: give the sketch's coil its centre-line height"));
+        }
+        if *size_by == solidcraft_doc::CoilSizeBy::RevolutionsAndPitch {
+            return Err(bad(cmd, "`height_measure: overall` needs `height`"));
+        }
+    }
+
+    match *size_by {
+        solidcraft_doc::CoilSizeBy::RevolutionsAndPitch => {
+            *height = None;
+        }
+        solidcraft_doc::CoilSizeBy::HeightAndPitch | solidcraft_doc::CoilSizeBy::HeightAndRevolutions => {
+            let Some(raw_h) = height.as_ref().filter(|h| !h.trim().is_empty()).cloned() else {
+                return Err(bad(cmd, "a height-sized coil requires `height`"));
+            };
+            check_expr(s, &raw_h, Kind::Length, cmd, "height")?;
+            let eff_diameter = if *height_measure == solidcraft_doc::CoilHeightMeasure::Overall
+                && *end_cut == solidcraft_doc::CoilEndCut::Square
+                && sketch.is_none()
+            {
+                match diameter {
+                    Some(d) => Some(d.clone()),
+                    None => match axis_ref {
+                        Some(solidcraft_doc::AxisRef::Model { geo }) => coil_picked_diameter(s, geo, cmd)?.map(|d| format!("{d} mm").into()),
+                        _ => None,
+                    },
+                }
+            } else {
+                diameter.clone()
+            };
+            if *size_by == solidcraft_doc::CoilSizeBy::HeightAndPitch {
+                let cl_h = coil_height_center_line(
+                    &s.doc,
+                    *height_measure,
+                    &raw_h,
+                    Some(pitch),
+                    eff_diameter.as_ref(),
+                    section_size.as_ref(),
+                    *section,
+                    *position,
+                    *end_cut,
+                    sketch.is_some(),
+                    "mm",
+                    cmd,
+                )?;
+                let pt_op = coil_operand_expr(pitch);
+                let [h_len, by] = coil_length_operands(&s.doc, [(&cl_h, "mm"), (&pt_op, "mm")]);
+                *turns = format!("({h_len}) / ({by})").into();
+                check_expr(s, turns, Kind::Unitless, cmd, "revolutions")?;
+            } else {
+                let cl_h = coil_height_center_line(
+                    &s.doc,
+                    *height_measure,
+                    &raw_h,
+                    None,
+                    eff_diameter.as_ref(),
+                    section_size.as_ref(),
+                    *section,
+                    *position,
+                    *end_cut,
+                    sketch.is_some(),
+                    "mm",
+                    cmd,
+                )?;
+                let n_op = coil_operand_expr(turns);
+                let [h_len] = coil_length_operands(&s.doc, [(&cl_h, "mm")]);
+                *pitch = format!("({h_len}) / ({n_op})").into();
+                check_expr(s, pitch, Kind::Length, cmd, "pitch")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_coil_derived_after_inline(s: &Session, doc: &mut solidcraft_doc::Document) {
+    let before_doc = s.doc.clone();
+    let snapshot = doc.clone();
+    for (before_f, f) in before_doc.features.iter().zip(doc.features.iter_mut()) {
+        let (
+            solidcraft_doc::FeatureKind::Coil { diameter: b_d, pitch: b_p, turns: b_t, height: b_h, section_size: b_s, .. },
+            solidcraft_doc::FeatureKind::Coil {
+                axis_ref,
+                sketch,
+                diameter,
+                pitch,
+                turns,
+                size_by,
+                height,
+                height_measure,
+                section_size,
+                section,
+                position,
+                end_cut,
+                ..
+            },
+        ) = (&before_f.kind, &mut f.kind)
+        else {
+            continue;
+        };
+        if (*b_d == *diameter && *b_p == *pitch && *b_t == *turns && *b_h == *height && *b_s == *section_size)
+            || *size_by == solidcraft_doc::CoilSizeBy::RevolutionsAndPitch
+        {
+            continue;
+        }
+        let Some(raw_h) = height.as_ref().filter(|h| !h.trim().is_empty()) else {
+            continue;
+        };
+        let eff_diameter =
+            if *height_measure == solidcraft_doc::CoilHeightMeasure::Overall && *end_cut == solidcraft_doc::CoilEndCut::Square && sketch.is_none() {
+                match diameter {
+                    Some(d) => Some(d.clone()),
+                    None => match axis_ref {
+                        Some(solidcraft_doc::AxisRef::Model { geo }) => {
+                            coil_picked_diameter(s, geo, "solid.coil").ok().flatten().map(|d| format!("{d} mm").into())
+                        }
+                        _ => None,
+                    },
+                }
+            } else {
+                diameter.clone()
+            };
+        let pitch_opt = if *size_by == solidcraft_doc::CoilSizeBy::HeightAndPitch { Some(&*pitch) } else { None };
+        let Ok(cl_h) = coil_height_center_line(
+            &snapshot,
+            *height_measure,
+            raw_h,
+            pitch_opt,
+            eff_diameter.as_ref(),
+            section_size.as_ref(),
+            *section,
+            *position,
+            *end_cut,
+            sketch.is_some(),
+            "mm",
+            "solid.coil",
+        ) else {
+            continue;
+        };
+        match *size_by {
+            solidcraft_doc::CoilSizeBy::RevolutionsAndPitch => {}
+            solidcraft_doc::CoilSizeBy::HeightAndPitch => {
+                let pt_op = coil_operand_expr(pitch);
+                let [h_len, by] = coil_length_operands(&snapshot, [(&cl_h, "mm"), (&pt_op, "mm")]);
+                *turns = format!("({h_len}) / ({by})").into();
+            }
+            solidcraft_doc::CoilSizeBy::HeightAndRevolutions => {
+                let n_op = coil_operand_expr(turns);
+                let [h_len] = coil_length_operands(&snapshot, [(&cl_h, "mm")]);
+                *pitch = format!("({h_len}) / ({n_op})").into();
+            }
+        }
+    }
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end
